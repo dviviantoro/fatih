@@ -1,0 +1,16 @@
+[package]
+name = "wakeword"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+ort = "2.0.0-rc.13"
+ndarray = "0.17"
+rand = "0.8"
+hound = "3.5"
+
+[[bin]]
+name = "wakeword-console-test"
+path = "src/bin/console_test.rs"

@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fatih — Voice</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  .hero { text-align: center; padding: 1.5rem 0; }
+  #state {
+    display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.95rem; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.05em; padding: 0.45rem 1.1rem; border-radius: 999px;
+    background: var(--surface-2); border: 1px solid var(--border); box-shadow: var(--shadow-sm);
+  }
+  #state .dot { width: 0.55rem; height: 0.55rem; border-radius: 999px; background: var(--text-faint); }
+  #transcript { min-height: 2.2rem; margin: 1.5rem 0; font-size: 1.15rem; color: var(--text); }
+  #transcript:empty::before { content: "…"; color: var(--text-faint); }
+  #toggle-btn {
+    font-size: 1.05rem; padding: 1.1rem 2.6rem; border-radius: 999px; border: 2px solid var(--accent);
+    background: transparent; color: var(--accent); cursor: pointer; user-select: none;
+    transition: all 0.15s ease; box-shadow: var(--shadow-sm);
+  }
+  #toggle-btn:hover:not(:disabled) { background: var(--accent-soft); }
+  #toggle-btn.active { background: var(--danger); border-color: var(--danger); color: white; }
+  .subtext { color: var(--text-muted); font-size: 0.85rem; max-width: 26rem; margin: 1.25rem auto 0; }
+  #error-banner {
+    display: none; margin: 1.25rem 0; padding: 0.8rem 1rem; border-radius: var(--radius-sm);
+    background: var(--danger-soft); color: var(--danger-soft-text); font-size: 0.88rem; text-align: left;
+  }
+  #conversation {
+    margin-top: 2rem; text-align: left; max-height: 22rem; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 0.6rem;
+  }
+  #conversation:empty::before {
+    content: "Say \"fatih\" to start — what you say and what Fatih replies will appear here.";
+    color: var(--text-faint); font-size: 0.85rem;
+  }
+  .turn { padding: 0.6rem 0.9rem; border-radius: var(--radius-sm); font-size: 0.9rem; line-height: 1.4; }
+  .turn.you { background: var(--surface-2); border: 1px solid var(--border); }
+  .turn.fatih { background: var(--accent-soft); }
+  .turn .who { font-weight: 700; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.7; display: block; margin-bottom: 0.2rem; }
+</style>
+</head>
+<body>
+<nav class="topnav">
+  <a class="brand" href="/">Home</a>
+  <div class="links">
+    <a href="/chat">Chat</a>
+    <a href="/voice" class="current">Voice</a>
+    <a href="/knowledge">Knowledge</a>
+    <a href="/config">Config</a>
+  </div>
+</nav>
+<div class="page narrow center">
+  <div class="hero">
+    <div id="state"><span class="dot"></span><span id="state-text">idle</span></div>
+    <div id="transcript"></div>
+    <button id="toggle-btn">Start listening</button>
+    <p class="subtext">
+      Uses your browser's mic/speaker — a stand-in for the robot's own hardware, per ui_architecture.md §2.3.
+      Say "fatih" to start talking, just like the physical robot.
+    </p>
+  </div>
+  <div id="error-banner"></div>
+  <div id="conversation"></div>
+</div>
+<script src="/voice.js"></script>
+</body>
+</html>

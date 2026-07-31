@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fatih — Chat</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  .page { display: flex; flex-direction: column; height: calc(100vh - 4.5rem); padding-bottom: 1.25rem; }
+  #messages {
+    flex: 1; display: flex; flex-direction: column; gap: 0.9rem; overflow-y: auto;
+    padding: 0.5rem 0.25rem 1rem;
+  }
+  #messages:empty::before {
+    content: "Ask Fatih anything — it'll answer from your uploaded documents when relevant.";
+    color: var(--text-faint); font-size: 0.9rem; margin: auto;
+  }
+  .msg { padding: 0.65rem 0.95rem; border-radius: var(--radius); line-height: 1.5; white-space: pre-wrap; max-width: 78%; box-shadow: var(--shadow-sm); }
+  .msg.user { background: var(--accent); color: var(--accent-contrast); align-self: flex-end; }
+  .msg.assistant { background: var(--surface); border: 1px solid var(--border); align-self: flex-start; }
+  .msg.assistant.typing { color: var(--text-faint); }
+  .sources { margin-top: 0.5rem; font-size: 0.78rem; color: var(--text-muted); }
+  .sources summary { cursor: pointer; font-weight: 600; }
+  .sources ul { margin: 0.35rem 0 0; padding-left: 1.1rem; }
+  form { display: flex; gap: 0.6rem; align-items: flex-end; padding-top: 0.75rem; border-top: 1px solid var(--border); }
+  textarea { flex: 1; resize: none; }
+</style>
+</head>
+<body>
+<nav class="topnav">
+  <a class="brand" href="/">Home</a>
+  <div class="links">
+    <a href="/chat" class="current">Chat</a>
+    <a href="/voice">Voice</a>
+    <a href="/knowledge">Knowledge</a>
+    <a href="/config">Config</a>
+  </div>
+</nav>
+<div class="page">
+  <div id="messages"></div>
+  <form id="chat-form">
+    <textarea id="chat-input" rows="1" placeholder="Ask Fatih anything..." autofocus></textarea>
+    <button id="send-btn" class="btn-primary" type="submit">Send</button>
+  </form>
+</div>
+<script src="/chat.js"></script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+[package]
+name = "orchestrator"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+db = { workspace = true }
+llm = { workspace = true }
+asr = { workspace = true }
+tts = { workspace = true }
+audio = { workspace = true }
+vad = { workspace = true }
+wakeword = { workspace = true }
+rag = { workspace = true }

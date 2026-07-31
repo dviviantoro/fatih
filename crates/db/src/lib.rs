@@ -1,0 +1,725 @@
+mod error;
+mod types;
+
+use std::sync::{Arc, Mutex};
+
+use rusqlite::Connection;
+use rusqlite::OptionalExtension;
+use rusqlite_migration::{Migrations, M};
+
+pub use error::DbError;
+pub use types::*;
+
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+}
+
+fn migrations() -> Migrations<'static> {
+    Migrations::new(vec![
+        M::up(include_str!("../migrations/0001_init.sql")),
+        M::up(include_str!("../migrations/0002_extracted_metadata.sql")),
+    ])
+}
+
+async fn with_conn<T, F>(conn: Arc<Mutex<Connection>>, f: F) -> Result<T, DbError>
+where
+    F: FnOnce(&Connection) -> Result<T, DbError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let conn = conn
+            .lock()
+            .map_err(|_| DbError::Internal("db mutex poisoned".to_string()))?;
+        f(&conn)
+    })
+    .await
+    .map_err(|e| DbError::Internal(e.to_string()))?
+}
+
+fn parse_document_status(s: &str, col: usize) -> rusqlite::Result<DocumentStatus> {
+    match s {
+        "pending" => Ok(DocumentStatus::Pending),
+        "processing" => Ok(DocumentStatus::Processing),
+        "ready" => Ok(DocumentStatus::Ready),
+        "failed" => Ok(DocumentStatus::Failed),
+        _ => Err(rusqlite::Error::InvalidColumnType(
+            col,
+            "status".into(),
+            rusqlite::types::Type::Text,
+        )),
+    }
+}
+
+fn parse_message_role(s: &str, col: usize) -> rusqlite::Result<MessageRole> {
+    match s {
+        "user" => Ok(MessageRole::User),
+        "assistant" => Ok(MessageRole::Assistant),
+        "system" => Ok(MessageRole::System),
+        _ => Err(rusqlite::Error::InvalidColumnType(
+            col,
+            "role".into(),
+            rusqlite::types::Type::Text,
+        )),
+    }
+}
+
+fn set_config_value(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO app_config (key, value, updated_at)
+         VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        rusqlite::params![key, value],
+    )?;
+    Ok(())
+}
+
+impl Db {
+    pub fn open(path: &str) -> Result<Self, DbError> {
+        let mut conn = Connection::open(path)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        migrations().to_latest(&mut conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub async fn get_config(&self) -> Result<AppConfig, DbError> {
+        with_conn(self.conn.clone(), |conn| {
+            let mut stmt = conn.prepare("SELECT key, value FROM app_config")?;
+            let mut map = std::collections::HashMap::new();
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (k, v) = row?;
+                map.insert(k, v);
+            }
+            Ok(AppConfig {
+                system_prompt: map.remove("system_prompt").unwrap_or_default(),
+                tts_voice: map.remove("tts_voice").unwrap_or_default(),
+                idle_timeout_seconds: map
+                    .remove("idle_timeout_seconds")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(9),
+                wake_threshold: map
+                    .remove("wake_threshold")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.6),
+                rag_document_similarity_threshold: map
+                    .remove("rag_document_similarity_threshold")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.3),
+                rag_chunk_top_k: map
+                    .remove("rag_chunk_top_k")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(4),
+            })
+        })
+        .await
+    }
+
+    pub async fn update_config(&self, update: AppConfigUpdate) -> Result<AppConfig, DbError> {
+        with_conn(self.conn.clone(), move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            if let Some(v) = &update.system_prompt {
+                set_config_value(&tx, "system_prompt", v)?;
+            }
+            if let Some(v) = &update.tts_voice {
+                set_config_value(&tx, "tts_voice", v)?;
+            }
+            if let Some(v) = update.idle_timeout_seconds {
+                set_config_value(&tx, "idle_timeout_seconds", &v.to_string())?;
+            }
+            if let Some(v) = update.wake_threshold {
+                set_config_value(&tx, "wake_threshold", &v.to_string())?;
+            }
+            if let Some(v) = update.rag_document_similarity_threshold {
+                set_config_value(&tx, "rag_document_similarity_threshold", &v.to_string())?;
+            }
+            if let Some(v) = update.rag_chunk_top_k {
+                set_config_value(&tx, "rag_chunk_top_k", &v.to_string())?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+        self.get_config().await
+    }
+
+    pub async fn list_documents(&self) -> Result<Vec<Document>, DbError> {
+        with_conn(self.conn.clone(), |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, status, summary, topics, chunk_count, created_at
+                 FROM documents ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let status_str: String = row.get(2)?;
+                let topics_json: Option<String> = row.get(4)?;
+                Ok(Document {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    status: parse_document_status(&status_str, 2)?,
+                    summary: row.get(3)?,
+                    topics: topics_json
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default(),
+                    chunk_count: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        })
+        .await
+    }
+
+    pub async fn get_document(&self, id: &str) -> Result<Option<DocumentDetail>, DbError> {
+        let id = id.to_string();
+        with_conn(self.conn.clone(), move |conn| {
+            let doc = conn.query_row(
+                "SELECT id, title, status, summary, topics, chunk_count, created_at
+                 FROM documents WHERE id = ?1",
+                [&id],
+                |row| {
+                    let status_str: String = row.get(2)?;
+                    let topics_json: Option<String> = row.get(4)?;
+                    Ok(DocumentDetail {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        status: parse_document_status(&status_str, 2)?,
+                        summary: row.get(3)?,
+                        topics: topics_json
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_default(),
+                        chunk_count: row.get(5)?,
+                        created_at: row.get(6)?,
+                        chunks: Vec::new(),
+                    })
+                },
+            );
+            let mut doc = match doc {
+                Ok(d) => d,
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+                Err(e) => return Err(DbError::from(e)),
+            };
+            let mut stmt = conn.prepare(
+                "SELECT id, chunk_index, text, summary, topics, entities
+                 FROM document_chunks WHERE document_id = ?1 ORDER BY chunk_index",
+            )?;
+            let chunks = stmt
+                .query_map([&doc.id], |row| {
+                    let topics_json: String = row.get(4)?;
+                    let entities_json: String = row.get(5)?;
+                    Ok(DocumentChunk {
+                        id: row.get(0)?,
+                        chunk_index: row.get(1)?,
+                        text: row.get(2)?,
+                        summary: row.get(3)?,
+                        topics: serde_json::from_str(&topics_json).unwrap_or_default(),
+                        entities: serde_json::from_str(&entities_json).unwrap_or_default(),
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            doc.chunks = chunks;
+            Ok(Some(doc))
+        })
+        .await
+    }
+
+    pub async fn delete_document(&self, id: &str) -> Result<bool, DbError> {
+        let id = id.to_string();
+        with_conn(self.conn.clone(), move |conn| {
+            let affected = conn.execute("DELETE FROM documents WHERE id = ?1", [&id])?;
+            Ok(affected > 0)
+        })
+        .await
+    }
+
+    pub async fn list_voices(&self) -> Result<Vec<Voice>, DbError> {
+        with_conn(self.conn.clone(), |conn| {
+            let mut stmt =
+                conn.prepare("SELECT id, display_name, language FROM voices ORDER BY display_name")?;
+            let rows = stmt.query_map([], |row| {
+                Ok(Voice {
+                    id: row.get(0)?,
+                    display_name: row.get(1)?,
+                    language: row.get(2)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        })
+        .await
+    }
+
+    /// Upserts the known voice list, e.g. from scanning the TTS voice assets
+    /// directory at startup (see `database_schema.md`'s `voices` table note).
+    pub async fn seed_voices(&self, voices: Vec<Voice>) -> Result<(), DbError> {
+        with_conn(self.conn.clone(), move |conn| {
+            for voice in &voices {
+                conn.execute(
+                    "INSERT INTO voices (id, display_name, language, sample_asset_path)
+                     VALUES (?1, ?2, ?3, NULL)
+                     ON CONFLICT(id) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        language = excluded.language",
+                    rusqlite::params![voice.id, voice.display_name, voice.language],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_conversation_messages(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<Message>, DbError> {
+        let conversation_id = conversation_id.to_string();
+        with_conn(self.conn.clone(), move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, role, text, used_rag, created_at
+                 FROM messages WHERE conversation_id = ?1 ORDER BY created_at",
+            )?;
+            let rows = stmt.query_map([&conversation_id], |row| {
+                let role_str: String = row.get(1)?;
+                let used_rag: i64 = row.get(3)?;
+                Ok(Message {
+                    id: row.get(0)?,
+                    role: parse_message_role(&role_str, 1)?,
+                    text: row.get(2)?,
+                    used_rag: used_rag != 0,
+                    created_at: row.get(4)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        })
+        .await
+    }
+
+    pub async fn conversation_exists(&self, conversation_id: &str) -> Result<bool, DbError> {
+        let conversation_id = conversation_id.to_string();
+        with_conn(self.conn.clone(), move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM conversations WHERE id = ?1",
+                [&conversation_id],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        })
+        .await
+    }
+
+    pub async fn create_conversation(&self, channel: &str) -> Result<String, DbError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let channel = channel.to_string();
+        let insert_id = id.clone();
+        with_conn(self.conn.clone(), move |conn| {
+            conn.execute(
+                "INSERT INTO conversations (id, channel) VALUES (?1, ?2)",
+                rusqlite::params![insert_id, channel],
+            )?;
+            Ok(())
+        })
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn create_message(
+        &self,
+        conversation_id: &str,
+        role: MessageRole,
+        text: String,
+        raw_asr_text: Option<String>,
+        used_rag: bool,
+    ) -> Result<Message, DbError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let conversation_id = conversation_id.to_string();
+        let insert_id = id.clone();
+        let insert_text = text.clone();
+        let created_at = with_conn(self.conn.clone(), move |conn| {
+            conn.query_row(
+                "INSERT INTO messages (id, conversation_id, role, text, raw_asr_text, used_rag)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 RETURNING created_at",
+                rusqlite::params![
+                    insert_id,
+                    conversation_id,
+                    role.as_str(),
+                    insert_text,
+                    raw_asr_text,
+                    used_rag as i64
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(DbError::from)
+        })
+        .await?;
+
+        Ok(Message {
+            id,
+            role,
+            text,
+            used_rag,
+            created_at,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_document(
+        &self,
+        title: &str,
+        source_filename: &str,
+        mime_type: &str,
+        content_hash: &str,
+        storage_path: &str,
+    ) -> Result<String, DbError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let insert_id = id.clone();
+        let title = title.to_string();
+        let source_filename = source_filename.to_string();
+        let mime_type = mime_type.to_string();
+        let content_hash = content_hash.to_string();
+        let storage_path = storage_path.to_string();
+        with_conn(self.conn.clone(), move |conn| {
+            conn.execute(
+                "INSERT INTO documents
+                    (id, title, source_filename, mime_type, status, content_hash, storage_path)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6)",
+                rusqlite::params![
+                    insert_id,
+                    title,
+                    source_filename,
+                    mime_type,
+                    content_hash,
+                    storage_path
+                ],
+            )?;
+            Ok(())
+        })
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn set_document_status(
+        &self,
+        id: &str,
+        status: DocumentStatus,
+        error_message: Option<&str>,
+    ) -> Result<(), DbError> {
+        let id = id.to_string();
+        let status = status.as_str();
+        let error_message = error_message.map(|s| s.to_string());
+        with_conn(self.conn.clone(), move |conn| {
+            conn.execute(
+                "UPDATE documents SET status = ?1, error_message = ?2,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE id = ?3",
+                rusqlite::params![status, error_message, id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Persists the document-level summary/topics/embedding and marks the
+    /// document `ready`, once ingestion of all its chunks has finished.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_document(
+        &self,
+        id: &str,
+        summary: &str,
+        topics: &[String],
+        keywords: &[String],
+        language: &str,
+        summary_embedding: &[f32],
+        chunk_count: i64,
+    ) -> Result<(), DbError> {
+        let id = id.to_string();
+        let summary = summary.to_string();
+        let topics_json =
+            serde_json::to_string(topics).map_err(|e| DbError::Internal(e.to_string()))?;
+        let keywords_json =
+            serde_json::to_string(keywords).map_err(|e| DbError::Internal(e.to_string()))?;
+        let language = language.to_string();
+        let embedding_blob = f32_slice_to_blob(summary_embedding);
+        with_conn(self.conn.clone(), move |conn| {
+            conn.execute(
+                "UPDATE documents SET status = 'ready', summary = ?1, topics = ?2,
+                    keywords = ?3, language = ?4,
+                    summary_embedding = ?5, chunk_count = ?6,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE id = ?7",
+                rusqlite::params![
+                    summary,
+                    topics_json,
+                    keywords_json,
+                    language,
+                    embedding_blob,
+                    chunk_count,
+                    id
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_chunk(
+        &self,
+        document_id: &str,
+        chunk_index: i64,
+        text: &str,
+        summary: &str,
+        topics: &[String],
+        entities: &[DocumentChunkEntity],
+        embedding: &[f32],
+    ) -> Result<String, DbError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let insert_id = id.clone();
+        let document_id = document_id.to_string();
+        let text = text.to_string();
+        let summary = summary.to_string();
+        let topics_json =
+            serde_json::to_string(topics).map_err(|e| DbError::Internal(e.to_string()))?;
+        let entities_json =
+            serde_json::to_string(entities).map_err(|e| DbError::Internal(e.to_string()))?;
+        let embedding_blob = f32_slice_to_blob(embedding);
+        with_conn(self.conn.clone(), move |conn| {
+            conn.execute(
+                "INSERT INTO document_chunks
+                    (id, document_id, chunk_index, text, summary, topics, entities, embedding)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    insert_id,
+                    document_id,
+                    chunk_index,
+                    text,
+                    summary,
+                    topics_json,
+                    entities_json,
+                    embedding_blob
+                ],
+            )?;
+            Ok(())
+        })
+        .await?;
+        Ok(id)
+    }
+
+    /// Loads every `ready` document's summary + embedding, for building the
+    /// in-memory RAG router index at startup (architecture.md §6.3).
+    pub async fn list_document_summaries_with_embeddings(
+        &self,
+    ) -> Result<Vec<EmbeddedDocumentSummary>, DbError> {
+        with_conn(self.conn.clone(), |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, summary, summary_embedding FROM documents
+                 WHERE status = 'ready' AND summary_embedding IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let embedding_blob: Vec<u8> = row.get(3)?;
+                Ok(EmbeddedDocumentSummary {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    summary: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    embedding: blob_to_f32_vec(&embedding_blob),
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        })
+        .await
+    }
+
+    /// Loads every chunk's text + embedding, for building the in-memory RAG
+    /// retrieval index at startup.
+    pub async fn list_all_chunks_with_embeddings(&self) -> Result<Vec<EmbeddedChunk>, DbError> {
+        with_conn(self.conn.clone(), |conn| {
+            let mut stmt =
+                conn.prepare("SELECT id, document_id, text, embedding FROM document_chunks")?;
+            let rows = stmt.query_map([], |row| {
+                let embedding_blob: Vec<u8> = row.get(3)?;
+                Ok(EmbeddedChunk {
+                    id: row.get(0)?,
+                    document_id: row.get(1)?,
+                    text: row.get(2)?,
+                    embedding: blob_to_f32_vec(&embedding_blob),
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        })
+        .await
+    }
+
+    /// The most recently active conversation's last `limit` messages
+    /// (chronological order), for the `/` dashboard's "recent conversation
+    /// summary" (ui_architecture.md §2.1). "Most recently active" = most
+    /// recent message timestamp, falling back to `started_at` for an empty
+    /// conversation.
+    pub async fn recent_conversation_summary(
+        &self,
+        limit: i64,
+    ) -> Result<Option<RecentConversation>, DbError> {
+        let conv = with_conn(self.conn.clone(), |conn| {
+            conn.query_row(
+                "SELECT c.id, c.channel FROM conversations c
+                 ORDER BY (SELECT MAX(created_at) FROM messages m WHERE m.conversation_id = c.id) DESC,
+                          c.started_at DESC
+                 LIMIT 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+        .await?;
+
+        let Some((conversation_id, channel)) = conv else {
+            return Ok(None);
+        };
+
+        let query_id = conversation_id.clone();
+        let mut messages = with_conn(self.conn.clone(), move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, role, text, used_rag, created_at FROM messages
+                 WHERE conversation_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![query_id, limit], |row| {
+                let role_str: String = row.get(1)?;
+                let used_rag: i64 = row.get(3)?;
+                Ok(Message {
+                    id: row.get(0)?,
+                    role: parse_message_role(&role_str, 1)?,
+                    text: row.get(2)?,
+                    used_rag: used_rag != 0,
+                    created_at: row.get(4)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        })
+        .await?;
+        messages.reverse();
+
+        Ok(Some(RecentConversation {
+            conversation_id,
+            channel,
+            messages,
+        }))
+    }
+
+    pub async fn create_message_source(
+        &self,
+        message_id: &str,
+        chunk_id: &str,
+        similarity_score: f32,
+    ) -> Result<(), DbError> {
+        let message_id = message_id.to_string();
+        let chunk_id = chunk_id.to_string();
+        with_conn(self.conn.clone(), move |conn| {
+            conn.execute(
+                "INSERT INTO message_sources (message_id, chunk_id, similarity_score)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(message_id, chunk_id) DO NOTHING",
+                rusqlite::params![message_id, chunk_id, similarity_score as f64],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Builds the `GET /api/documents/{id}/extracted` view: document-level
+    /// fields plus every chunk's entities aggregated into the fixed NER
+    /// taxonomy (unrecognized/non-matching labels are dropped rather than
+    /// bucketed elsewhere, since the target shape has no catch-all field).
+    pub async fn get_extracted_metadata(
+        &self,
+        id: &str,
+    ) -> Result<Option<ExtractedDocumentMetadata>, DbError> {
+        let doc_id = id.to_string();
+        let row = with_conn(self.conn.clone(), move |conn| {
+            conn.query_row(
+                "SELECT source_filename, content_hash, storage_path, language, keywords, topics
+                 FROM documents WHERE id = ?1",
+                [&doc_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+        .await?;
+
+        let Some((filename, hash, location, language, keywords_json, topics_json)) = row else {
+            return Ok(None);
+        };
+
+        let keywords: Vec<String> = keywords_json
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let topics: Vec<String> = topics_json
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let query_id = id.to_string();
+        let entities_json_list = with_conn(self.conn.clone(), move |conn| {
+            let mut stmt =
+                conn.prepare("SELECT entities FROM document_chunks WHERE document_id = ?1")?;
+            let rows = stmt.query_map([&query_id], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        })
+        .await?;
+
+        let mut ner = NerCategories::default();
+        for entities_json in entities_json_list {
+            let Ok(entities) = serde_json::from_str::<Vec<DocumentChunkEntity>>(&entities_json)
+            else {
+                continue;
+            };
+            for e in entities {
+                let bucket = match e.label.to_uppercase().as_str() {
+                    "PERSON" => &mut ner.person,
+                    "ORG" | "ORGANIZATION" => &mut ner.org,
+                    "GPE" | "LOCATION" | "LOC" => &mut ner.gpe,
+                    "DATE" => &mut ner.date,
+                    "MONEY" | "CURRENCY" => &mut ner.money,
+                    _ => continue,
+                };
+                if !bucket.contains(&e.text) {
+                    bucket.push(e.text);
+                }
+            }
+        }
+
+        Ok(Some(ExtractedDocumentMetadata {
+            hash: hash.unwrap_or_default(),
+            filename,
+            location: location.unwrap_or_default(),
+            keywords,
+            language: language.unwrap_or_else(|| "unknown".to_string()),
+            ner,
+            topics,
+        }))
+    }
+}
+
+fn f32_slice_to_blob(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn blob_to_f32_vec(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}

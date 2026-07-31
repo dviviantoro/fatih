@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wakeword",
+    "crates/vad",
+    "crates/asr",
+    "crates/llm",
+    "crates/tts",
+    "crates/rag",
+    "crates/audio",
+    "crates/orchestrator",
+    "crates/db",
+    "crates/api",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+db = { path = "crates/db" }
+wakeword = { path = "crates/wakeword" }
+vad = { path = "crates/vad" }
+asr = { path = "crates/asr" }
+llm = { path = "crates/llm" }
+tts = { path = "crates/tts" }
+rag = { path = "crates/rag" }
+audio = { path = "crates/audio" }
+orchestrator = { path = "crates/orchestrator" }
+
+[profile.release]
+lto = true

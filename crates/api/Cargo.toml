@@ -1,0 +1,35 @@
+[package]
+name = "api"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "fatih-server"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+db.workspace = true
+llm.workspace = true
+tts.workspace = true
+asr.workspace = true
+orchestrator.workspace = true
+rag.workspace = true
+hound = "3.5"
+axum = { version = "0.8", features = ["multipart", "ws"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+vad.workspace = true
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+utoipa = { version = "5", features = ["axum_extras"] }
+utoipa-swagger-ui = { version = "9", features = ["axum"] }
+toml = "0.8"
+sha2 = "0.10"
+uuid.workspace = true
+axum-server = { version = "0.8.0", features = ["tls-rustls"] }
+rcgen = "0.14.8"
+if-addrs = "0.15.0"

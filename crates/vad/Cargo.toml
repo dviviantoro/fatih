@@ -1,0 +1,12 @@
+[package]
+name = "vad"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+webrtc-vad = "0.4"
+
+[dev-dependencies]
+hound = "3.5"

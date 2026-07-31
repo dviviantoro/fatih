@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fatih — Config</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  textarea { width: 100%; box-sizing: border-box; }
+  input[type=number] { width: 6rem; }
+  .row { display: flex; align-items: center; gap: 0.7rem; margin-bottom: 0.9rem; }
+  .row output { min-width: 3rem; text-align: right; font-variant-numeric: tabular-nums; font-size: 0.85rem; color: var(--text-muted); }
+  .field { margin-bottom: 0.9rem; }
+  .field:last-child { margin-bottom: 0; }
+  .save-row { display: flex; align-items: center; gap: 0.85rem; position: sticky; bottom: 1rem; margin-top: 1.5rem; }
+  #save-status { font-size: 0.85rem; color: var(--success); font-weight: 600; }
+  #preview-audio { display: none; }
+</style>
+</head>
+<body>
+<nav class="topnav">
+  <a class="brand" href="/">Home</a>
+  <div class="links">
+    <a href="/chat">Chat</a>
+    <a href="/voice">Voice</a>
+    <a href="/knowledge">Knowledge</a>
+    <a href="/config" class="current">Config</a>
+  </div>
+</nav>
+<div class="page">
+  <h1>Config</h1>
+  <form id="config-form">
+    <fieldset>
+      <legend>System prompt</legend>
+      <textarea id="system_prompt" rows="5"></textarea>
+    </fieldset>
+
+    <fieldset>
+      <legend>Voice</legend>
+      <div class="field">
+        <label for="tts_voice">Voice</label>
+        <div class="row">
+          <select id="tts_voice"></select>
+          <button type="button" class="btn-secondary" id="preview-btn">▶ Preview</button>
+        </div>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Hands-free behavior</legend>
+      <div class="field">
+        <label for="idle_timeout_seconds">Idle timeout (seconds)</label>
+        <p class="hint">If woken but no speech follows within this window, return to idle.</p>
+        <input type="number" id="idle_timeout_seconds" min="1" max="60">
+      </div>
+      <div class="field">
+        <label for="wake_threshold">Wake sensitivity threshold</label>
+        <p class="hint">Higher = fewer false wakes, but may require speaking more clearly.</p>
+        <div class="row"><input type="range" id="wake_threshold" min="0" max="1" step="0.01"><output id="wake_threshold_out"></output></div>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Knowledge base (RAG)</legend>
+      <div class="field">
+        <label for="rag_document_similarity_threshold">Document match threshold</label>
+        <p class="hint">Higher = more conservative; will skip using your documents more often.
+          Real matches from this embedding model typically score 0.25&ndash;0.6, not near 1.0 &mdash;
+          values much above 0.6 will reject nearly everything.</p>
+        <div class="row"><input type="range" id="rag_document_similarity_threshold" min="0" max="1" step="0.01"><output id="rag_document_similarity_threshold_out"></output></div>
+      </div>
+      <div class="field">
+        <label for="rag_chunk_top_k">Chunks retrieved per answer</label>
+        <input type="number" id="rag_chunk_top_k" min="1" max="20">
+      </div>
+    </fieldset>
+
+    <div class="save-row">
+      <button type="submit" class="btn-primary">Save</button>
+      <span id="save-status"></span>
+    </div>
+  </form>
+</div>
+<audio id="preview-audio"></audio>
+<script src="/config.js"></script>
+</body>
+</html>

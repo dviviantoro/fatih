@@ -1,0 +1,22 @@
+[package]
+name = "rag"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+llm.workspace = true
+db.workspace = true
+ort = "2.0.0-rc.13"
+ndarray = "0.17"
+tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
+pdf-extract = "0.12"
+whatlang = "0.18"
+
+[[bin]]
+name = "rag-embed-console-test"
+path = "src/bin/embed_console_test.rs"

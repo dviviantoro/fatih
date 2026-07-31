@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fatih — Knowledge</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  #dropzone {
+    border: 2px dashed var(--border); border-radius: var(--radius); padding: 2rem; text-align: center;
+    margin-bottom: 1.5rem; cursor: pointer; color: var(--text-muted); font-size: 0.9rem;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  #dropzone:hover { border-color: var(--accent); color: var(--text); }
+  #dropzone.dragover { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-soft-text); }
+  table.card { padding: 0; overflow: hidden; }
+  table.card th, table.card td { padding: 0.85rem 1rem; }
+  table.card thead th:first-child, table.card tbody td:first-child { padding-left: 1.25rem; }
+  table.card thead th:last-child, table.card tbody td:last-child { padding-right: 1.25rem; }
+  .details-btn { margin-right: 0.4rem; }
+  summary { cursor: pointer; }
+  #empty-state { text-align: center; padding: 2.5rem 1rem; color: var(--text-muted); }
+
+  #detail-overlay {
+    display: none; position: fixed; inset: 0; background: rgba(10, 11, 14, 0.55);
+    align-items: center; justify-content: center; z-index: 10; padding: 1rem;
+  }
+  #detail-overlay.open { display: flex; }
+  #detail-modal {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-lg); max-width: 42rem; width: 100%; max-height: 85vh; overflow-y: auto; padding: 1.5rem;
+  }
+  #detail-modal h2 { margin-top: 0; padding-right: 2rem; }
+  #detail-close {
+    float: right; background: none; border: none; font-size: 1.3rem; line-height: 1; cursor: pointer;
+    color: var(--text-muted); padding: 0.2rem 0.4rem; border-radius: var(--radius-sm);
+  }
+  #detail-close:hover { background: var(--surface-2); color: var(--text); }
+  .chunk-card { border: 1px solid var(--border); border-radius: var(--radius); padding: 0.85rem 1rem; margin-bottom: 0.75rem; }
+  .chunk-card h4 { margin: 0 0 0.5rem; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; color: var(--text-faint); }
+  .chunk-text { font-size: 0.85rem; color: var(--text-muted); white-space: pre-wrap; margin-top: 0.5rem; }
+  .view-toggle { margin-bottom: 1.1rem; display: flex; gap: 0.4rem; }
+  .view-toggle button { font-size: 0.78rem; padding: 0.3rem 0.7rem; }
+  .view-toggle button.active { background: var(--accent); color: var(--accent-contrast); border-color: var(--accent); }
+  #detail-json {
+    display: none; font-size: 0.76rem; white-space: pre-wrap; word-break: break-word;
+    background: var(--surface-2); padding: 0.85rem; border-radius: var(--radius-sm); margin: 0;
+  }
+</style>
+</head>
+<body>
+<nav class="topnav">
+  <a class="brand" href="/">Home</a>
+  <div class="links">
+    <a href="/chat">Chat</a>
+    <a href="/voice">Voice</a>
+    <a href="/knowledge" class="current">Knowledge</a>
+    <a href="/config">Config</a>
+  </div>
+</nav>
+<div class="page wide">
+  <h1>Knowledge</h1>
+  <div id="dropzone">Drag &amp; drop a PDF, TXT, or MD file here, or click to choose one.</div>
+  <input type="file" id="file-input" accept=".pdf,.txt,.md" style="display:none">
+  <table class="card">
+    <thead><tr><th>Title</th><th>Status</th><th>Chunks</th><th>Uploaded</th><th>Summary / Topics</th><th></th></tr></thead>
+    <tbody id="doc-list"></tbody>
+  </table>
+</div>
+
+<div id="detail-overlay">
+  <div id="detail-modal">
+    <button id="detail-close" aria-label="Close">&times;</button>
+    <h2 id="detail-title"></h2>
+    <div class="view-toggle">
+      <button id="view-rendered" class="btn-secondary active">Rendered</button>
+      <button id="view-json" class="btn-secondary">Extracted JSON</button>
+    </div>
+    <div id="detail-rendered"></div>
+    <pre id="detail-json"></pre>
+  </div>
+</div>
+
+<script src="/knowledge.js"></script>
+</body>
+</html>

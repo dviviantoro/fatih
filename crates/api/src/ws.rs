@@ -1,0 +1,451 @@
+use std::sync::Arc;
+
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::response::IntoResponse;
+use db::MessageRole;
+use llm::GenerationConfig;
+use serde::Deserialize;
+use tokio::sync::mpsc;
+
+use crate::routes::chat::{build_chat_messages, persist_sources, route_and_retrieve};
+use crate::state::AppState;
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClientChatMessage {
+    UserMessage { text: String },
+}
+
+pub async fn ws_chat(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_chat(socket, state))
+}
+
+async fn handle_chat(mut socket: WebSocket, state: AppState) {
+    let mut conversation_id: Option<String> = None;
+
+    while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+        let Ok(ClientChatMessage::UserMessage { text: user_text }) =
+            serde_json::from_str::<ClientChatMessage>(&text)
+        else {
+            continue;
+        };
+
+        let conv_id = match &conversation_id {
+            Some(id) => id.clone(),
+            None => match state.db.create_conversation("text").await {
+                Ok(id) => {
+                    conversation_id = Some(id.clone());
+                    id
+                }
+                Err(e) => {
+                    tracing::error!("failed to create conversation: {e}");
+                    break;
+                }
+            },
+        };
+
+        let rag_context = route_and_retrieve(&state, &user_text).await;
+        let gen_config = GenerationConfig::default();
+
+        let chat_messages = match build_chat_messages(
+            &state,
+            &conv_id,
+            &user_text,
+            &rag_context,
+            gen_config.max_tokens,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::error!("failed to build chat messages: {e}");
+                break;
+            }
+        };
+
+        if let Err(e) = state
+            .db
+            .create_message(
+                &conv_id,
+                MessageRole::User,
+                user_text,
+                None,
+                rag_context.used_rag(),
+            )
+            .await
+        {
+            tracing::error!("failed to persist user message: {e}");
+        }
+
+        let mut rx = match state.llm.generate_chat_stream(&chat_messages, gen_config) {
+            Ok(rx) => rx,
+            Err(e) => {
+                tracing::error!("failed to start generation: {e}");
+                continue;
+            }
+        };
+
+        let mut full_text = String::new();
+        while let Some(chunk) = rx.recv().await {
+            match chunk {
+                Ok(piece) => {
+                    full_text.push_str(&piece);
+                    let frame = serde_json::json!({"type": "token", "text": piece});
+                    if socket
+                        .send(WsMessage::Text(frame.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("generation error: {e}");
+                    break;
+                }
+            }
+        }
+
+        match state
+            .db
+            .create_message(
+                &conv_id,
+                MessageRole::Assistant,
+                full_text,
+                None,
+                rag_context.used_rag(),
+            )
+            .await
+        {
+            Ok(assistant_message) => {
+                if let Err(e) =
+                    persist_sources(&state, &assistant_message.id, &rag_context.sources).await
+                {
+                    tracing::error!("failed to persist message sources: {e}");
+                }
+            }
+            Err(e) => tracing::error!("failed to persist assistant message: {e}"),
+        }
+
+        let documents: Vec<_> = {
+            let mut seen = std::collections::HashSet::new();
+            rag_context
+                .sources
+                .iter()
+                .filter(|s| seen.insert(s.document_id.clone()))
+                .map(|s| serde_json::json!({"id": s.document_id, "title": s.document_title}))
+                .collect()
+        };
+        let sources = serde_json::json!({"type": "sources", "documents": documents});
+        if socket
+            .send(WsMessage::Text(sources.to_string().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let done = serde_json::json!({"type": "done"});
+        if socket
+            .send(WsMessage::Text(done.to_string().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Client -> server control messages for the continuous `/ws/voice`
+/// session: the browser streams raw PCM continuously between `StartSession`
+/// and `StopSession` (no more push-to-talk) — the server runs the exact
+/// same wake-word/VAD/barge-in state machine as the physical hands-free
+/// loop (`orchestrator::run_with`), just sourced from/sinked to this
+/// WebSocket instead of `cpal`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClientVoiceMessage {
+    StartSession,
+    StopSession,
+}
+
+/// Outgoing `/ws/voice` events, funneled through one channel so a single
+/// task owns the WebSocket's write half (required — `SplitSink::send` takes
+/// `&mut self`) while the orchestrator session, its state broadcast, and its
+/// transcript channel all produce events concurrently.
+enum OutgoingVoiceEvent {
+    State(&'static str),
+    Transcript(String),
+    ResponseToken(String),
+    Interrupt,
+    AudioChunk {
+        seq: u32,
+        sample_rate: u32,
+        samples: Vec<f32>,
+    },
+}
+
+struct WsPlaybackSink {
+    tx: mpsc::UnboundedSender<OutgoingVoiceEvent>,
+    seq: std::sync::atomic::AtomicU32,
+}
+
+impl orchestrator::PlaybackSink for WsPlaybackSink {
+    fn enqueue(&self, samples: Vec<f32>, sample_rate: u32) -> Result<(), orchestrator::OrchestratorError> {
+        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.tx
+            .send(OutgoingVoiceEvent::AudioChunk { seq, sample_rate, samples })
+            .map_err(|_| orchestrator::OrchestratorError::SessionClosed)
+    }
+
+    fn interrupt(&self) -> Result<(), orchestrator::OrchestratorError> {
+        self.tx
+            .send(OutgoingVoiceEvent::Interrupt)
+            .map_err(|_| orchestrator::OrchestratorError::SessionClosed)
+    }
+}
+
+struct WsFrameSource {
+    rx: mpsc::UnboundedReceiver<Vec<f32>>,
+}
+
+impl orchestrator::FrameSource for WsFrameSource {
+    async fn recv(&mut self) -> Option<Vec<f32>> {
+        self.rx.recv().await
+    }
+}
+
+pub async fn ws_voice(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_voice(socket, state))
+}
+
+/// One browser session's worth of background tasks — torn down on
+/// `StopSession` or socket close.
+struct VoiceSession {
+    frame_tx: mpsc::UnboundedSender<Vec<f32>>,
+    pcm_buffer: Vec<f32>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl VoiceSession {
+    /// Re-chunks incoming samples into exactly `vad::FRAME_SAMPLES`-length
+    /// frames before forwarding — every consumer in `orchestrator`
+    /// (wake-word scoring, VAD, barge-in detection) requires that exact,
+    /// fixed frame size, matching what `audio::MicStream` guarantees for
+    /// the physical mic.
+    fn push_audio(&mut self, incoming: &[f32]) {
+        self.pcm_buffer.extend_from_slice(incoming);
+        while self.pcm_buffer.len() >= vad::FRAME_SAMPLES {
+            let frame: Vec<f32> = self.pcm_buffer.drain(0..vad::FRAME_SAMPLES).collect();
+            let _ = self.frame_tx.send(frame);
+        }
+    }
+
+    fn stop(self) {
+        for task in self.tasks {
+            task.abort();
+        }
+    }
+}
+
+fn start_voice_session(state: AppState, out_tx: mpsc::UnboundedSender<OutgoingVoiceEvent>) -> VoiceSession {
+    let (frame_tx, frame_rx) = mpsc::unbounded_channel::<Vec<f32>>();
+    let (transcript_tx, mut transcript_rx) = mpsc::unbounded_channel::<String>();
+    let (response_tx, mut response_rx) = mpsc::unbounded_channel::<String>();
+    let (status_tx, mut status_rx) = tokio::sync::broadcast::channel::<orchestrator::State>(16);
+
+    let mic = WsFrameSource { rx: frame_rx };
+    let playback = WsPlaybackSink {
+        tx: out_tx.clone(),
+        seq: std::sync::atomic::AtomicU32::new(0),
+    };
+
+    let deps = orchestrator::OrchestratorDeps {
+        db: state.db.clone(),
+        llm: Arc::clone(&state.llm),
+        asr: Arc::clone(&state.asr),
+        tts: Arc::clone(&state.tts),
+        voice_styles: Arc::clone(&state.voice_styles),
+        embedder: Arc::clone(&state.embedder),
+        rag_index: Arc::clone(&state.rag_index),
+        wakeword_paths: state.wakeword_paths.clone(),
+        wake_debounce_frames: 2,
+        barge_in_debounce_frames: 3,
+        trailing_silence_ms: 600,
+        min_speech_ms: 200,
+        status_tx: Some(status_tx),
+        transcript_tx: Some(transcript_tx),
+        response_tx: Some(response_tx),
+    };
+
+    let orchestrator_task = tokio::spawn(async move {
+        if let Err(e) = orchestrator::run_with(deps, mic, playback).await {
+            tracing::info!(error = %e, "voice session orchestrator ended");
+        }
+    });
+
+    let status_out_tx = out_tx.clone();
+    let status_task = tokio::spawn(async move {
+        while let Ok(s) = status_rx.recv().await {
+            if status_out_tx
+                .send(OutgoingVoiceEvent::State(orchestrator_state_label(s)))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let transcript_out_tx = out_tx.clone();
+    let transcript_task = tokio::spawn(async move {
+        while let Some(t) = transcript_rx.recv().await {
+            if transcript_out_tx.send(OutgoingVoiceEvent::Transcript(t)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let response_out_tx = out_tx.clone();
+    let response_task = tokio::spawn(async move {
+        while let Some(t) = response_rx.recv().await {
+            if response_out_tx.send(OutgoingVoiceEvent::ResponseToken(t)).is_err() {
+                break;
+            }
+        }
+    });
+
+    VoiceSession {
+        frame_tx,
+        pcm_buffer: Vec::new(),
+        tasks: vec![orchestrator_task, status_task, transcript_task, response_task],
+    }
+}
+
+async fn run_voice_writer(
+    mut ws_tx: futures_util::stream::SplitSink<WebSocket, WsMessage>,
+    mut rx: mpsc::UnboundedReceiver<OutgoingVoiceEvent>,
+) {
+    use futures_util::SinkExt;
+
+    while let Some(event) = rx.recv().await {
+        let ok = match event {
+            OutgoingVoiceEvent::State(value) => {
+                let msg = serde_json::json!({"type": "state", "value": value});
+                ws_tx.send(WsMessage::Text(msg.to_string().into())).await.is_ok()
+            }
+            OutgoingVoiceEvent::Transcript(text) => {
+                let msg = serde_json::json!({"type": "transcript", "text": text});
+                ws_tx.send(WsMessage::Text(msg.to_string().into())).await.is_ok()
+            }
+            OutgoingVoiceEvent::ResponseToken(text) => {
+                let msg = serde_json::json!({"type": "response_token", "text": text});
+                ws_tx.send(WsMessage::Text(msg.to_string().into())).await.is_ok()
+            }
+            OutgoingVoiceEvent::Interrupt => {
+                let msg = serde_json::json!({"type": "interrupt"});
+                ws_tx.send(WsMessage::Text(msg.to_string().into())).await.is_ok()
+            }
+            OutgoingVoiceEvent::AudioChunk { seq, sample_rate, samples } => {
+                let start = serde_json::json!({
+                    "type": "audio_chunk_start",
+                    "seq": seq,
+                    "sample_rate": sample_rate
+                });
+                if ws_tx.send(WsMessage::Text(start.to_string().into())).await.is_err() {
+                    break;
+                }
+                let mut bytes = Vec::with_capacity(samples.len() * 4);
+                for s in &samples {
+                    bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                if ws_tx.send(WsMessage::Binary(bytes.into())).await.is_err() {
+                    break;
+                }
+                let end = serde_json::json!({"type": "audio_chunk_end", "seq": seq});
+                ws_tx.send(WsMessage::Text(end.to_string().into())).await.is_ok()
+            }
+        };
+        if !ok {
+            break;
+        }
+    }
+}
+
+async fn handle_voice(socket: WebSocket, state: AppState) {
+    use futures_util::StreamExt;
+
+    let (ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<OutgoingVoiceEvent>();
+    let writer_task = tokio::spawn(run_voice_writer(ws_tx, out_rx));
+
+    let _ = out_tx.send(OutgoingVoiceEvent::State("idle"));
+
+    let mut session: Option<VoiceSession> = None;
+
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            WsMessage::Binary(bytes) => {
+                if let Some(s) = &mut session {
+                    let samples: Vec<f32> = bytes
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    s.push_audio(&samples);
+                }
+            }
+            WsMessage::Text(text) => match serde_json::from_str::<ClientVoiceMessage>(&text) {
+                Ok(ClientVoiceMessage::StartSession) => {
+                    if session.is_none() {
+                        session = Some(start_voice_session(state.clone(), out_tx.clone()));
+                    }
+                }
+                Ok(ClientVoiceMessage::StopSession) => {
+                    if let Some(s) = session.take() {
+                        s.stop();
+                    }
+                    let _ = out_tx.send(OutgoingVoiceEvent::State("idle"));
+                }
+                Err(_) => {}
+            },
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    if let Some(s) = session.take() {
+        s.stop();
+    }
+    writer_task.abort();
+}
+
+pub async fn ws_status(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_status(socket, state))
+}
+
+fn orchestrator_state_label(state: orchestrator::State) -> &'static str {
+    match state {
+        orchestrator::State::IdleListening => "idle",
+        orchestrator::State::Ack => "listening",
+        orchestrator::State::Listening => "listening",
+        orchestrator::State::Transcribing => "transcribing",
+        orchestrator::State::Routing | orchestrator::State::Generating => "generating",
+        orchestrator::State::Speaking => "speaking",
+    }
+}
+
+async fn send_state(socket: &mut WebSocket, value: &str) -> bool {
+    let msg = serde_json::json!({"type": "state", "value": value});
+    socket.send(WsMessage::Text(msg.to_string().into())).await.is_ok()
+}
+
+async fn handle_status(mut socket: WebSocket, state: AppState) {
+    let mut rx = state.orchestrator_status.subscribe();
+    if !send_state(&mut socket, "idle").await {
+        return;
+    }
+    while let Ok(orch_state) = rx.recv().await {
+        if !send_state(&mut socket, orchestrator_state_label(orch_state)).await {
+            return;
+        }
+    }
+}

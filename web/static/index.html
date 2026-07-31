@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fatih</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  .hero { text-align: center; padding: 1rem 0 2rem; }
+  .hero h1 { font-size: 1.9rem; margin: 0.25rem 0 0.9rem; }
+  #state-badge {
+    display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.85rem; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.05em; padding: 0.4rem 1rem; border-radius: 999px;
+    background: var(--surface-2); color: var(--text-muted); box-shadow: var(--shadow-sm); border: 1px solid var(--border);
+  }
+  #state-badge .dot { width: 0.5rem; height: 0.5rem; border-radius: 999px; background: var(--text-faint); transition: background 0.2s ease; }
+
+  /* ---------- animated robot ---------- */
+  .robot-wrap { display: flex; justify-content: center; margin-bottom: 0.5rem; height: 6.5rem; align-items: flex-end; }
+  .robot { position: relative; width: 5rem; animation: robot-float 3.2s ease-in-out infinite; }
+  @keyframes robot-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-10px); } }
+  .robot-antenna {
+    position: absolute; top: -0.9rem; left: 50%; width: 2px; height: 1rem; background: var(--accent);
+    transform-origin: bottom center; animation: antenna-sway 2.1s ease-in-out infinite;
+  }
+  .robot-antenna::after {
+    content: ""; position: absolute; top: -0.55rem; left: -0.27rem; width: 0.6rem; height: 0.6rem;
+    border-radius: 999px; background: var(--accent); box-shadow: 0 0 10px var(--accent);
+  }
+  @keyframes antenna-sway { 0%, 100% { transform: rotate(-7deg); } 50% { transform: rotate(7deg); } }
+  .robot-head {
+    width: 3.8rem; height: 2.9rem; margin: 0 auto; background: var(--surface); border: 2px solid var(--border);
+    border-radius: 0.9rem; box-shadow: var(--shadow); display: flex; align-items: center; justify-content: center; gap: 0.55rem;
+  }
+  .robot-eye { width: 0.5rem; height: 0.5rem; border-radius: 999px; background: var(--accent); animation: robot-blink 4.5s infinite; }
+  .robot-eye.right { animation-delay: 0.05s; }
+  @keyframes robot-blink { 0%, 92%, 100% { transform: scaleY(1); } 96% { transform: scaleY(0.15); } }
+  .robot-body {
+    width: 4.6rem; height: 2.5rem; margin: 0.4rem auto 0; background: var(--surface); border: 2px solid var(--border);
+    border-radius: 0.85rem; box-shadow: var(--shadow-sm); display: flex; align-items: center; justify-content: center;
+  }
+  .robot-light { width: 0.65rem; height: 0.65rem; border-radius: 999px; background: var(--success); box-shadow: 0 0 9px var(--success); animation: robot-pulse 1.7s ease-in-out infinite; }
+  @keyframes robot-pulse { 0%, 100% { opacity: 0.45; } 50% { opacity: 1; } }
+  .robot-shadow {
+    width: 3rem; height: 0.5rem; margin: 0.5rem auto 0; border-radius: 999px; background: var(--border);
+    animation: shadow-pulse 3.2s ease-in-out infinite; opacity: 0.6;
+  }
+  @keyframes shadow-pulse { 0%, 100% { transform: scaleX(1); opacity: 0.5; } 50% { transform: scaleX(0.75); opacity: 0.3; } }
+
+  /* ---------- symmetrical nav grid ---------- */
+  .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.9rem; margin-bottom: 1.5rem; }
+  @media (max-width: 26rem) { .grid { grid-template-columns: 1fr; } }
+  .nav-card {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.5rem;
+    aspect-ratio: 1.3 / 1; padding: 1rem; text-decoration: none; color: inherit; text-align: center;
+  }
+  .nav-card:hover { text-decoration: none; border-color: var(--accent); box-shadow: var(--shadow); transform: translateY(-2px); }
+  .nav-card svg { width: 1.6rem; height: 1.6rem; color: var(--accent); }
+  .nav-card .title { font-weight: 650; font-size: 0.95rem; }
+  .nav-card .sub { font-weight: 400; font-size: 0.78rem; color: var(--text-muted); line-height: 1.3; }
+
+  #recent .turn { font-size: 0.88rem; margin-bottom: 0.55rem; line-height: 1.45; }
+  #recent .turn b { text-transform: capitalize; color: var(--accent); }
+  .footer-links { text-align: center; margin-top: 1.5rem; font-size: 0.85rem; }
+</style>
+</head>
+<body>
+<nav class="topnav">
+  <a class="brand" href="/">Home</a>
+  <div class="links">
+    <a href="/chat">Chat</a>
+    <a href="/voice">Voice</a>
+    <a href="/knowledge">Knowledge</a>
+    <a href="/config">Config</a>
+  </div>
+</nav>
+<div class="page">
+  <div class="hero">
+    <div class="robot-wrap" aria-hidden="true">
+      <div class="robot">
+        <div class="robot-antenna"></div>
+        <div class="robot-head">
+          <div class="robot-eye left"></div>
+          <div class="robot-eye right"></div>
+        </div>
+        <div class="robot-body"><div class="robot-light"></div></div>
+        <div class="robot-shadow"></div>
+      </div>
+    </div>
+    <h1>Fatih</h1>
+    <div id="state-badge"><span class="dot"></span><span id="state-text">idle</span></div>
+  </div>
+
+  <div class="grid">
+    <a class="nav-card card" href="/chat">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+      <span class="title">Chat</span>
+      <span class="sub">Text conversation</span>
+    </a>
+    <a class="nav-card card" href="/voice">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+      <span class="title">Voice</span>
+      <span class="sub">Hands-free, mic &amp; speaker</span>
+    </a>
+    <a class="nav-card card" href="/knowledge">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+      <span class="title">Knowledge</span>
+      <span class="sub">Upload &amp; manage documents</span>
+    </a>
+    <a class="nav-card card" href="/config">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span class="title">Config</span>
+      <span class="sub">Prompt, voice, thresholds</span>
+    </a>
+  </div>
+
+  <div class="card" id="recent">
+    <h2>Recent conversation</h2>
+    <div id="recent-body" class="muted">Loading...</div>
+  </div>
+
+  <p class="footer-links muted" id="health"></p>
+  <p class="footer-links"><a href="/swagger-ui">API docs (Swagger UI)</a></p>
+</div>
+<script src="/index.js"></script>
+</body>
+</html>

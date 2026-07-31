@@ -1,0 +1,313 @@
+openapi: 3.0.3
+info:
+  title: Fatih Voice Assistant API
+  description: >
+    Local API for the Fatih offline voice assistant robot. Backs the web UI
+    (chat, hands-free voice, knowledge ingestion, configuration) documented
+    in ui_architecture.md. This file is a hand-written baseline target —
+    the running server serves a utoipa-generated spec at
+    /api-docs/openapi.json and Swagger UI at /swagger-ui; keep them in sync.
+  version: "0.1.0"
+servers:
+  - url: http://localhost:8080
+tags:
+  - name: documents
+  - name: chat
+  - name: conversations
+  - name: config
+  - name: voices
+  - name: system
+
+paths:
+  /api/documents:
+    get:
+      tags: [documents]
+      summary: List all ingested documents
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Document" }
+    post:
+      tags: [documents]
+      summary: Upload a document for ingestion
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        "202":
+          description: Accepted, ingestion started
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadAccepted" }
+        "415":
+          description: Unsupported file type
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  /api/documents/{id}:
+    get:
+      tags: [documents]
+      summary: Get full document detail including chunks
+      parameters:
+        - $ref: "#/components/parameters/DocumentId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DocumentDetail" }
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+    delete:
+      tags: [documents]
+      summary: Delete a document and its chunks
+      parameters:
+        - $ref: "#/components/parameters/DocumentId"
+      responses:
+        "204": { description: No content }
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  /api/chat:
+    post:
+      tags: [chat]
+      summary: Send a chat message (non-streaming; UI uses /ws/chat instead)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChatRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ChatResponse" }
+
+  /api/conversations/{id}/messages:
+    get:
+      tags: [conversations]
+      summary: List messages in a conversation
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Message" }
+
+  /api/config:
+    get:
+      tags: [config]
+      summary: Get current runtime configuration
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AppConfig" }
+    put:
+      tags: [config]
+      summary: Update runtime configuration (partial update accepted)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AppConfigUpdate" }
+      responses:
+        "200":
+          description: OK, returns full updated config
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AppConfig" }
+
+  /api/voices:
+    get:
+      tags: [voices]
+      summary: List available Supertonic voices
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Voice" }
+
+  /api/voices/{id}/preview:
+    post:
+      tags: [voices]
+      summary: Synthesize a short sample phrase in the given voice
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: WAV audio
+          content:
+            audio/wav:
+              schema: { type: string, format: binary }
+
+  /api/health:
+    get:
+      tags: [system]
+      summary: Health check and current orchestrator state
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+
+components:
+  parameters:
+    DocumentId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
+  schemas:
+    Document:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        status: { $ref: "#/components/schemas/DocumentStatus" }
+        summary: { type: string, nullable: true }
+        topics: { type: array, items: { type: string } }
+        chunk_count: { type: integer }
+        created_at: { type: string, format: date-time }
+
+    DocumentDetail:
+      allOf:
+        - $ref: "#/components/schemas/Document"
+        - type: object
+          properties:
+            chunks:
+              type: array
+              items: { $ref: "#/components/schemas/DocumentChunk" }
+
+    DocumentChunk:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        chunk_index: { type: integer }
+        text: { type: string }
+        summary: { type: string }
+        topics: { type: array, items: { type: string } }
+        entities:
+          type: array
+          items:
+            type: object
+            properties:
+              text: { type: string }
+              label: { type: string }
+
+    DocumentStatus:
+      type: string
+      enum: [pending, processing, ready, failed]
+
+    UploadAccepted:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/DocumentStatus" }
+
+    ChatRequest:
+      type: object
+      required: [message]
+      properties:
+        conversation_id: { type: string, format: uuid, nullable: true }
+        message: { type: string }
+
+    ChatResponse:
+      type: object
+      properties:
+        conversation_id: { type: string, format: uuid }
+        message: { type: string }
+        used_rag: { type: boolean }
+        sources:
+          type: array
+          items: { $ref: "#/components/schemas/Source" }
+
+    Source:
+      type: object
+      properties:
+        chunk_id: { type: string, format: uuid }
+        document_id: { type: string, format: uuid }
+        similarity_score: { type: number, format: float }
+
+    Message:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        role: { type: string, enum: [user, assistant, system] }
+        text: { type: string }
+        used_rag: { type: boolean }
+        created_at: { type: string, format: date-time }
+
+    AppConfig:
+      type: object
+      properties:
+        system_prompt: { type: string }
+        tts_voice: { type: string }
+        idle_timeout_seconds: { type: integer }
+        wake_threshold: { type: number, format: float }
+        rag_document_similarity_threshold: { type: number, format: float }
+        rag_chunk_top_k: { type: integer }
+
+    AppConfigUpdate:
+      type: object
+      description: Any subset of AppConfig fields
+      properties:
+        system_prompt: { type: string }
+        tts_voice: { type: string }
+        idle_timeout_seconds: { type: integer }
+        wake_threshold: { type: number, format: float }
+        rag_document_similarity_threshold: { type: number, format: float }
+        rag_chunk_top_k: { type: integer }
+
+    Voice:
+      type: object
+      properties:
+        id: { type: string }
+        display_name: { type: string }
+        language: { type: string }
+
+    Health:
+      type: object
+      properties:
+        status: { type: string }
+        state: { type: string }
+        models_loaded: { type: boolean }
+
+    ApiError:
+      type: object
+      properties:
+        error: { type: string }
+        code: { type: string }
