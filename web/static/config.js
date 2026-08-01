@@ -4,6 +4,8 @@
   const voiceSelect = document.getElementById('tts_voice');
   const previewBtn = document.getElementById('preview-btn');
   const previewAudio = document.getElementById('preview-audio');
+  const llmSelect = document.getElementById('llm_model_path');
+  const embeddingSelect = document.getElementById('embedding_model_path');
 
   const fields = {
     system_prompt: document.getElementById('system_prompt'),
@@ -11,6 +13,11 @@
     wake_threshold: document.getElementById('wake_threshold'),
     rag_document_similarity_threshold: document.getElementById('rag_document_similarity_threshold'),
     rag_chunk_top_k: document.getElementById('rag_chunk_top_k'),
+    speaker_volume: document.getElementById('speaker_volume'),
+    extraction_prompt: document.getElementById('extraction_prompt'),
+    vad_mode: document.getElementById('vad_mode'),
+    ack_phrase: document.getElementById('ack_phrase'),
+    vocabulary_hints: document.getElementById('vocabulary_hints'),
   };
 
   function bindRangeOutput(id) {
@@ -22,6 +29,30 @@
   }
   bindRangeOutput('wake_threshold');
   bindRangeOutput('rag_document_similarity_threshold');
+  bindRangeOutput('speaker_volume');
+
+  function fillModelSelect(select, options, selectedPath) {
+    select.innerHTML = '';
+    const def = document.createElement('option');
+    def.value = '';
+    def.textContent = '(default from config.toml)';
+    select.appendChild(def);
+    for (const o of options) {
+      const opt = document.createElement('option');
+      opt.value = o.path;
+      opt.textContent = o.filename;
+      select.appendChild(opt);
+    }
+    select.value = selectedPath && options.some(o => o.path === selectedPath) ? selectedPath : '';
+  }
+
+  async function loadModels(selectedLlm, selectedEmbedding) {
+    const res = await fetch('/api/models');
+    if (!res.ok) return;
+    const models = await res.json();
+    fillModelSelect(llmSelect, models.llm, selectedLlm);
+    fillModelSelect(embeddingSelect, models.embedding, selectedEmbedding);
+  }
 
   async function loadVoices(selected) {
     const res = await fetch('/api/voices');
@@ -46,10 +77,17 @@
     fields.wake_threshold.value = cfg.wake_threshold;
     fields.rag_document_similarity_threshold.value = cfg.rag_document_similarity_threshold;
     fields.rag_chunk_top_k.value = cfg.rag_chunk_top_k;
+    fields.speaker_volume.value = cfg.speaker_volume;
+    fields.extraction_prompt.value = cfg.extraction_prompt;
+    fields.vad_mode.value = cfg.vad_mode;
+    fields.ack_phrase.value = cfg.ack_phrase;
+    fields.vocabulary_hints.value = cfg.vocabulary_hints;
     document.getElementById('wake_threshold_out').textContent = Number(cfg.wake_threshold).toFixed(2);
     document.getElementById('rag_document_similarity_threshold_out').textContent =
       Number(cfg.rag_document_similarity_threshold).toFixed(2);
+    document.getElementById('speaker_volume_out').textContent = Number(cfg.speaker_volume).toFixed(2);
     await loadVoices(cfg.tts_voice);
+    await loadModels(cfg.llm_model_path, cfg.embedding_model_path);
   }
 
   previewBtn.addEventListener('click', async () => {
@@ -80,6 +118,13 @@
       wake_threshold: Number(fields.wake_threshold.value),
       rag_document_similarity_threshold: Number(fields.rag_document_similarity_threshold.value),
       rag_chunk_top_k: Number(fields.rag_chunk_top_k.value),
+      speaker_volume: Number(fields.speaker_volume.value),
+      extraction_prompt: fields.extraction_prompt.value,
+      vad_mode: fields.vad_mode.value,
+      ack_phrase: fields.ack_phrase.value,
+      vocabulary_hints: fields.vocabulary_hints.value,
+      llm_model_path: llmSelect.value,
+      embedding_model_path: embeddingSelect.value,
     };
     saveStatus.textContent = 'Saving...';
     const res = await fetch('/api/config', {

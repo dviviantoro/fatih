@@ -257,10 +257,15 @@ async fn run_ingestion(
         .map(|info| info.lang().eng_name().to_string())
         .unwrap_or_else(|| "unknown".to_string());
 
+    // Configurable via `/config`'s extraction prompt editor; falls back to
+    // `ingest::CHUNK_PROMPT` when unset (see `db::get_config`).
+    let extraction_prompt = db.get_config().await?.extraction_prompt;
+
     let mut chunk_summaries = Vec::with_capacity(chunks.len());
     let mut all_keywords: Vec<String> = Vec::new();
     for (idx, chunk) in chunks.iter().enumerate() {
-        let extraction = ingest::extract_chunk_metadata(llm, chunk).await;
+        let extraction =
+            ingest::extract_chunk_metadata(llm, chunk, Some(&extraction_prompt)).await;
         let embedding = embedder.embed(chunk.clone()).await?;
         db.insert_chunk(
             document_id,

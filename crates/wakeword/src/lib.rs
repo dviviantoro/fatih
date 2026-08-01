@@ -103,6 +103,33 @@ impl WakewordEngine {
             feature_buffer: Array2::<f32>::zeros((0, EMBED_DIM)),
             last_score: 0.0,
         };
+        engine.reset()?;
+        Ok(engine)
+    }
+
+    /// Clears all streaming state and re-primes the feature buffer, as if
+    /// freshly loaded.
+    ///
+    /// Must be called before starting a new "listen for the wake word"
+    /// session that follows a gap where [`Self::process`] wasn't called at
+    /// all (e.g. the whole ack → listen → transcribe → generate → speak
+    /// turn) — [`Self::process`] returns `self.last_score` unchanged for any
+    /// call that doesn't land on an 80ms chunk boundary, which is true for
+    /// the first few frames of every call. Without a reset, those first few
+    /// calls in a new session hand back whatever score was cached from the
+    /// *previous* wake (by definition at or above threshold, since that's
+    /// what fired it), and the debouncer only needs 2 consecutive
+    /// above-threshold frames to fire — so the robot would instantly
+    /// "detect" its own stale cached score as a brand new wake, on
+    /// completely silent audio, within the first 40ms of listening again.
+    /// This was reported as "wake word is always detected" right after
+    /// every idle timeout.
+    pub fn reset(&mut self) -> Result<(), WakewordError> {
+        self.raw_data_buffer.clear();
+        self.melspectrogram_buffer = Array2::<f32>::ones((EMBED_WINDOW, MEL_BINS));
+        self.accumulated_samples = 0;
+        self.raw_data_remainder.clear();
+        self.last_score = 0.0;
 
         // Prime the feature buffer with embeddings of ~4s of noise, matching
         // upstream's init (`AudioFeatures.__init__`). These placeholder rows
@@ -114,10 +141,8 @@ impl WakewordEngine {
         let noise: Vec<f32> = (0..CHUNK_SAMPLES * 50)
             .map(|_| rng.gen_range(-1000.0..1000.0))
             .collect();
-        let initial = engine.embed_clip(&noise)?;
-        engine.feature_buffer = initial;
-
-        Ok(engine)
+        self.feature_buffer = self.embed_clip(&noise)?;
+        Ok(())
     }
 
     /// Feeds `samples` (raw int16-range mono 16kHz PCM, arbitrary length)

@@ -31,7 +31,7 @@ async fn transcribes_jfk_sample() {
     .expect("failed to start whisper-server");
 
     let transcript = engine
-        .transcribe(samples)
+        .transcribe(samples, "")
         .await
         .expect("transcription failed")
         .filtered

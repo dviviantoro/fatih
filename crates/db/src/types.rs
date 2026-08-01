@@ -68,6 +68,41 @@ pub struct AppConfig {
     pub wake_threshold: f64,
     pub rag_document_similarity_threshold: f64,
     pub rag_chunk_top_k: i64,
+    /// Playback gain applied to everything sent to the speaker (1.0 =
+    /// unchanged, 0.0 = mute). Read fresh on every wake, same as
+    /// `tts_voice` (see `orchestrator::play_ack`'s hot-reload note).
+    pub speaker_volume: f64,
+    /// Absolute path to a `.gguf` file to load instead of `config.toml`'s
+    /// `[models] llm_gguf_path`. Empty = use the config.toml default. Model
+    /// paths are explicitly NOT hot-reloadable (CLAUDE.md) — this takes
+    /// effect on the next `fatih-server` restart.
+    pub llm_model_path: String,
+    /// Same as `llm_model_path`, for the RAG embedding `.onnx` model.
+    pub embedding_model_path: String,
+    /// System prompt used for per-chunk NER/topic/summary extraction during
+    /// document ingestion. Must keep asking for the same JSON schema
+    /// (`entities`/`topics`/`keywords`/`summary`) or extraction will
+    /// silently fall back to empty metadata for every chunk. Defaults to
+    /// [`DEFAULT_EXTRACTION_PROMPT`].
+    pub extraction_prompt: String,
+    /// `webrtc-vad` aggressiveness mode used for wake-phrase and
+    /// question-listening speech detection: one of `"quality"` (least
+    /// aggressive/most sensitive — the default, best for a mic that isn't
+    /// right next to your mouth), `"low_bitrate"`, `"aggressive"`, or
+    /// `"very_aggressive"` (most aggressive/least sensitive — requires loud,
+    /// close-talking speech, but rejects room noise hardest). Read fresh on
+    /// every wake, same as `speaker_volume`.
+    pub vad_mode: String,
+    /// What Fatih says the instant it wakes, before it has heard the
+    /// question. Synthesized once per voice and cached (see
+    /// `orchestrator::play_ack`), so changing this takes effect on the next
+    /// wake, not immediately.
+    pub ack_phrase: String,
+    /// Comma-separated list of words the ASR transcript should be
+    /// fuzzy-snapped to, for vocabulary the robot hears often but whisper
+    /// keeps misspelling (e.g. "Tazakka" catching "tajaka"/"tazaja"/...).
+    /// Empty = no correction applied. Read fresh on every transcription.
+    pub vocabulary_hints: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
@@ -78,7 +113,34 @@ pub struct AppConfigUpdate {
     pub wake_threshold: Option<f64>,
     pub rag_document_similarity_threshold: Option<f64>,
     pub rag_chunk_top_k: Option<i64>,
+    pub speaker_volume: Option<f64>,
+    pub llm_model_path: Option<String>,
+    pub embedding_model_path: Option<String>,
+    pub extraction_prompt: Option<String>,
+    pub vad_mode: Option<String>,
+    pub ack_phrase: Option<String>,
+    pub vocabulary_hints: Option<String>,
 }
+
+/// Built-in per-chunk extraction prompt, used whenever `app_config`'s
+/// `extraction_prompt` is unset or blank. Kept here (not in `rag`, which
+/// depends on `db`) so `db::get_config` can fall back to it without a
+/// circular crate dependency; `rag::ingest` re-exports it as `CHUNK_PROMPT`.
+///
+/// Entity labels are a fixed, standard NER taxonomy (not open-ended) so
+/// `db::get_extracted_metadata` can group them into `GET
+/// /api/documents/{id}/extracted`'s fixed `ner: {PERSON, ORG, GPE, DATE,
+/// MONEY}` shape without a lossy free-text-label mapping step.
+pub const DEFAULT_EXTRACTION_PROMPT: &str = "You are a document analysis assistant. Given a chunk of text, \
+respond with ONLY a single JSON object (no markdown fences, no commentary) matching exactly \
+this schema: {\"entities\": [{\"text\": string, \"label\": string}], \"topics\": [string, string], \
+\"keywords\": [string, string, string], \"summary\": string}. \"entities\" are named entities \
+mentioned in the text; \"label\" MUST be exactly one of: PERSON (named individuals), ORG \
+(organizations/institutions/companies), GPE (countries/cities/geopolitical locations), DATE \
+(date/time references), MONEY (currency amounts) — omit any entity that doesn't clearly fit one \
+of these five categories. \"topics\" is 2-3 short high-level theme tags. \"keywords\" is 3-6 \
+specific key terms or short phrases from the text (more granular than topics). \"summary\" is \
+1-2 sentences. If the text contains none of something, use an empty list.";
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Voice {

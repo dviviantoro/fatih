@@ -32,16 +32,10 @@ pub struct DocumentExtraction {
 // `db::get_extracted_metadata` can group them into `GET
 // /api/documents/{id}/extracted`'s fixed `ner: {PERSON, ORG, GPE, DATE,
 // MONEY}` shape without a lossy free-text-label mapping step.
-const CHUNK_PROMPT: &str = "You are a document analysis assistant. Given a chunk of text, \
-respond with ONLY a single JSON object (no markdown fences, no commentary) matching exactly \
-this schema: {\"entities\": [{\"text\": string, \"label\": string}], \"topics\": [string, string], \
-\"keywords\": [string, string, string], \"summary\": string}. \"entities\" are named entities \
-mentioned in the text; \"label\" MUST be exactly one of: PERSON (named individuals), ORG \
-(organizations/institutions/companies), GPE (countries/cities/geopolitical locations), DATE \
-(date/time references), MONEY (currency amounts) — omit any entity that doesn't clearly fit one \
-of these five categories. \"topics\" is 2-3 short high-level theme tags. \"keywords\" is 3-6 \
-specific key terms or short phrases from the text (more granular than topics). \"summary\" is \
-1-2 sentences. If the text contains none of something, use an empty list.";
+//
+// Defined in `db` (not here) so `db::get_config` can fall back to it without
+// a circular dependency on `rag`; re-exported here under its original name.
+pub const CHUNK_PROMPT: &str = db::DEFAULT_EXTRACTION_PROMPT;
 
 const DOCUMENT_PROMPT: &str = "You are a document analysis assistant. Given a list of chunk \
 summaries from one document, respond with ONLY a single JSON object (no markdown fences, no \
@@ -113,9 +107,17 @@ fn extract_json_object(s: &str) -> Option<&str> {
 /// per-chunk extraction failure shouldn't fail the whole document's
 /// ingestion — the chunk's raw text and embedding are still useful for
 /// retrieval even without NER/topics).
-pub async fn extract_chunk_metadata(llm: &Arc<LlmEngine>, chunk_text: &str) -> ChunkExtraction {
+pub async fn extract_chunk_metadata(
+    llm: &Arc<LlmEngine>,
+    chunk_text: &str,
+    prompt_override: Option<&str>,
+) -> ChunkExtraction {
+    let prompt = prompt_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(CHUNK_PROMPT);
     let truncated: String = chunk_text.chars().take(4000).collect();
-    match run_json_extraction(llm, CHUNK_PROMPT, &truncated).await {
+    match run_json_extraction(llm, prompt, &truncated).await {
         Ok(raw) => match extract_json_object(&raw).and_then(|j| serde_json::from_str(j).ok()) {
             Some(extraction) => extraction,
             None => {

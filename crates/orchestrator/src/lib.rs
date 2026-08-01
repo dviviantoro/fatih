@@ -18,13 +18,13 @@ pub use wake_phrase::{match_wake_phrase, WakeMatch};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use audio::{MicStream, PlaybackQueue};
 use db::{Db, MessageRole};
 use llm::{ChatMessage, GenerationConfig, LlmEngine};
 use tts::{SentenceChunker, SharedTtsEngine, Style};
-use vad::{f32_to_i16_frame, SegmentEvent, UtteranceSegmenter, VadGate, VadMode};
+use vad::{f32_to_i16_frame, SegmentEvent, UtteranceSegmenter, VadMode};
 use wakeword::{normalize_to_pcm16, WakeDebouncer, WakewordEngine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,22 @@ pub enum State {
     Generating,
     Speaking,
 }
+
+/// How many times in a row `Transcribing` may come back with nothing but a
+/// noise/hallucination tag before the robot gives up and goes back to
+/// `IdleListening`. VAD segments plenty of non-speech (a click, a breath, a
+/// cough) as an "utterance" worth transcribing; without a retry budget the
+/// first one of those after a wake ended the whole interaction, which meant
+/// the user had to say the wake word again just to ask their question.
+const MAX_NOISE_RETRIES: u32 = 2;
+
+/// Response length cap for the voice/hands-free pipeline specifically —
+/// well below `llm::GenerationConfig::default()`'s 512, which is shared
+/// with text chat where longer on-screen answers are fine. A spoken answer
+/// that long is a genuinely long wait; this only shortens the worst case
+/// (a verbose answer), since normal short answers already stop at EOS well
+/// before either cap.
+const VOICE_MAX_TOKENS: i32 = 200;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OrchestratorError {
@@ -66,11 +82,20 @@ pub enum OrchestratorError {
 /// and, in the `api` crate, by a WebSocket-fed equivalent.
 pub trait FrameSource: Send {
     fn recv(&mut self) -> impl Future<Output = Option<Vec<f32>>> + Send;
+    /// Mutes/unmutes capture (see [`audio::MicStream::set_muted`]). Default
+    /// no-op: the browser `/ws/voice` source has no physical echo path of
+    /// its own (mic and speaker are separate `getUserMedia`/`<audio>`
+    /// pipelines with the browser's own echo cancellation), so only the
+    /// physical `cpal` source needs to actually implement this.
+    fn set_muted(&self, _muted: bool) {}
 }
 
 impl FrameSource for MicStream {
     async fn recv(&mut self) -> Option<Vec<f32>> {
         MicStream::recv(self).await
+    }
+    fn set_muted(&self, muted: bool) {
+        MicStream::set_muted(self, muted);
     }
 }
 
@@ -79,16 +104,31 @@ impl FrameSource for MicStream {
 /// equivalent that streams chunks to the browser instead of a speaker.
 pub trait PlaybackSink: Send + Sync {
     fn enqueue(&self, samples: Vec<f32>, sample_rate: u32) -> Result<(), OrchestratorError>;
-    /// Immediately stops playback and drops everything queued (barge-in).
-    fn interrupt(&self) -> Result<(), OrchestratorError>;
+    /// Sets playback gain (1.0 = unchanged). Default no-op: the browser
+    /// `/ws/voice` sink has no physical speaker of its own — the client
+    /// controls its own `<audio>` element volume — so only the physical
+    /// `cpal` sink needs to actually implement this.
+    fn set_volume(&self, _volume: f32) {}
+    /// True once everything enqueued has actually finished playing. Default
+    /// `true` (nothing to wait for): the browser sink streams chunks to the
+    /// client over the WS connection and has no local buffer of its own to
+    /// drain, so callers gate on their own duration estimate for that sink
+    /// same as before — only the physical `cpal` sink can answer this
+    /// precisely (see `audio::PlaybackQueue::is_drained`).
+    fn is_drained(&self) -> bool {
+        true
+    }
 }
 
 impl PlaybackSink for PlaybackQueue {
     fn enqueue(&self, samples: Vec<f32>, sample_rate: u32) -> Result<(), OrchestratorError> {
         PlaybackQueue::enqueue(self, samples, sample_rate).map_err(OrchestratorError::from)
     }
-    fn interrupt(&self) -> Result<(), OrchestratorError> {
-        PlaybackQueue::interrupt(self).map_err(OrchestratorError::from)
+    fn set_volume(&self, volume: f32) {
+        PlaybackQueue::set_volume(self, volume);
+    }
+    fn is_drained(&self) -> bool {
+        PlaybackQueue::is_drained(self)
     }
 }
 
@@ -112,9 +152,6 @@ pub struct OrchestratorDeps {
     /// firing a wake event (architecture.md §4: "require threshold for 2
     /// consecutive frames").
     pub wake_debounce_frames: u32,
-    /// Consecutive above-threshold VAD frames required during `SPEAKING`
-    /// before treating it as a genuine barge-in rather than noise/echo.
-    pub barge_in_debounce_frames: u32,
     pub trailing_silence_ms: u32,
     pub min_speech_ms: u32,
     pub status_tx: Option<tokio::sync::broadcast::Sender<State>>,
@@ -134,9 +171,12 @@ pub struct OrchestratorDeps {
 /// forever (or until a fatal I/O error). Intended for the server's
 /// background hands-free task — see [`run_with`] for the browser-session
 /// equivalent.
-pub async fn run(deps: OrchestratorDeps) -> Result<(), OrchestratorError> {
-    let mic = MicStream::start(vad::FRAME_SAMPLES)?;
-    let playback = PlaybackQueue::start()?;
+pub async fn run(
+    deps: OrchestratorDeps,
+    devices: audio::DeviceSelection,
+) -> Result<(), OrchestratorError> {
+    let mic = MicStream::start_with(vad::FRAME_SAMPLES, &devices)?;
+    let playback = PlaybackQueue::start_with(&devices)?;
     run_with(deps, mic, playback).await
 }
 
@@ -167,21 +207,32 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
     // A question the user said in the same breath as the wake word ("fatih,
     // who is Ada?") — lets `Ack` skip the listen step entirely.
     let mut pending_question: Option<String> = None;
-    // Synthesized ack audio, cached across wakes (keyed by voice id, so a
-    // voice change via /config still takes effect). Re-synthesizing "Yes
-    // bos!" on every single wake added most of a second of dead air before
-    // the robot answered.
-    let mut ack_cache: Option<(String, Vec<f32>)> = None;
+    // Synthesized ack audio, cached across wakes (keyed by voice id + ack
+    // phrase, so a change to either via /config still takes effect).
+    // Re-synthesizing the ack phrase on every single wake added most of a
+    // second of dead air before the robot answered.
+    let mut ack_cache: Option<(String, String, Vec<f32>)> = None;
+    // How many times in a row `Transcribing` has come back with nothing but
+    // a noise/hallucination tag ("[BLANK_AUDIO]", "[CLICK]", ...) for the
+    // *current* wake. VAD segments plenty of non-speech (a click, a breath,
+    // a cough) as an "utterance" worth transcribing; whisper correctly
+    // tags those as noise, but giving up on the whole interaction the first
+    // time that happens made the robot bail after every stray sound instead
+    // of waiting for the actual question. Reset to 0 on every fresh wake.
+    let mut noise_retries: u32 = 0;
 
     loop {
         state = match state {
             State::IdleListening => {
                 let config = deps.db.get_config().await?;
+                playback.set_volume(config.speaker_volume as f32);
                 match wait_for_wake(
                     &mut mic,
                     &mut wakeword_engine,
                     config.wake_threshold as f32,
                     deps.wake_debounce_frames,
+                    parse_vad_mode(&config.vad_mode),
+                    &config.vocabulary_hints,
                     &deps,
                 )
                 .await?
@@ -194,8 +245,8 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                 State::Ack
             }
             State::Ack => {
-                tracing::info!("wake detected — replying \"Yes bos!\"");
-                play_ack(&deps, &playback, &mut ack_cache).await?;
+                tracing::info!("wake detected — replying with ack phrase");
+                play_ack(&deps, &mic, &playback, &mut ack_cache).await?;
                 match pending_question.take() {
                     // The wake word and the question arrived together, so
                     // there's nothing left to listen for — go straight to
@@ -210,6 +261,7 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                     }
                     None => {
                         tracing::info!("listening for your question...");
+                        noise_retries = 0;
                         State::Listening
                     }
                 }
@@ -222,6 +274,7 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                     idle_timeout,
                     deps.trailing_silence_ms,
                     deps.min_speech_ms,
+                    parse_vad_mode(&config.vad_mode),
                 )
                 .await?
                 {
@@ -235,7 +288,7 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                     }
                     None => {
                         tracing::info!("no speech heard before idle timeout, going back to sleep");
-                        play_idle_earcon(&playback)?;
+                        play_idle_earcon(&mic, &playback).await?;
                         State::IdleListening
                     }
                 }
@@ -243,7 +296,24 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
             State::Transcribing => {
                 let pcm16 = pending_utterance.take().unwrap_or_default();
                 let samples_f32 = i16_to_f32_normalized(&pcm16);
-                let transcription = deps.asr.transcribe(samples_f32).await?;
+                // Nobody reads the mic while ASR runs (a few hundred ms),
+                // but `MicStream`'s channel is unbounded, so frames captured
+                // during that gap would otherwise pile up unconsumed and
+                // then get drained all at once — not in real time — the
+                // next time something does read the mic. When that next
+                // reader was `wait_for_wake`, this stale backlog (often
+                // still containing the tail of whatever was just judged
+                // noise) could cross the wake debounce threshold in a
+                // handful of milliseconds, immediately re-triggering a wake
+                // that no one actually said. Muting here drops those frames
+                // at the source instead of letting them queue up.
+                let config = deps.db.get_config().await?;
+                mic.set_muted(true);
+                let transcription = deps
+                    .asr
+                    .transcribe(samples_f32, &config.vocabulary_hints)
+                    .await?;
+                mic.set_muted(false);
                 match transcription.filtered {
                     Some(text) if !text.trim().is_empty() => {
                         tracing::info!(heard = %text, "transcribed");
@@ -254,11 +324,21 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                         State::Routing
                     }
                     _ => {
-                        tracing::info!(
-                            raw = %transcription.raw,
-                            "transcription was empty/noise after filtering, going back to sleep"
-                        );
-                        State::IdleListening
+                        if noise_retries < MAX_NOISE_RETRIES {
+                            noise_retries += 1;
+                            tracing::info!(
+                                raw = %transcription.raw,
+                                attempt = noise_retries,
+                                "heard only noise/silence, still listening for your question..."
+                            );
+                            State::Listening
+                        } else {
+                            tracing::info!(
+                                raw = %transcription.raw,
+                                "transcription was empty/noise after filtering, going back to sleep"
+                            );
+                            State::IdleListening
+                        }
                     }
                 }
             }
@@ -294,7 +374,19 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
 
                 let rag_context = std::mem::take(&mut pending_rag_context);
                 let conv_id = get_or_create_conversation(&deps.db, &mut conversation_id).await?;
-                let gen_config = GenerationConfig::default();
+                // Capped well below `GenerationConfig::default()`'s 512 —
+                // that default is shared with text chat, where a longer
+                // on-screen answer is fine, but a *spoken* answer this long
+                // is a genuinely long wait even before TTS: at maybe 20-30
+                // tokens/sec on this board, 512 tokens is 15-25+ seconds of
+                // generation alone. Voice answers should be concise anyway;
+                // this only shortens the worst case (verbose answers), not
+                // normal short ones, which already stop well before either
+                // cap.
+                let gen_config = GenerationConfig {
+                    max_tokens: VOICE_MAX_TOKENS,
+                    ..GenerationConfig::default()
+                };
                 let chat_messages = build_chat_messages(
                     &deps.db,
                     &deps.llm,
@@ -320,24 +412,30 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                 let config = deps.db.get_config().await?;
                 let style = deps.voice_styles.get(&config.tts_voice).cloned();
 
+                // Muted for the whole thinking+speaking phase, not just
+                // while audio is actually playing — there's no AEC on this
+                // board, so an open mic here picks up Fatih's own voice
+                // (and its room echo/tail) as if it were the user, which is
+                // exactly what was producing nonsense-language transcripts.
+                // Unmuted unconditionally before the `?`, so an error mid
+                // speech (e.g. a TTS failure) can never leave the mic
+                // permanently deaf.
+                mic.set_muted(true);
                 let outcome = speak_response(
-                    &mut mic,
                     &playback,
                     &deps.tts,
                     style.as_ref(),
                     rx,
-                    deps.barge_in_debounce_frames,
                     &deps.db,
                     &conv_id,
                     &rag_context.sources,
                     &deps,
                 )
-                .await?;
+                .await;
+                mic.set_muted(false);
+                outcome?;
 
-                match outcome {
-                    SpeakOutcome::BargeIn => State::Listening,
-                    SpeakOutcome::Completed => State::IdleListening,
-                }
+                State::IdleListening
             }
             State::Speaking => unreachable!("Speaking is handled inline within Generating"),
         };
@@ -367,6 +465,20 @@ enum WakeSignal {
 const IDLE_ASR_MIN_SECS: f32 = 0.25;
 const IDLE_ASR_MAX_SECS: f32 = 12.0;
 
+/// Maps `AppConfig.vad_mode` to a `webrtc-vad` mode, defaulting to `Quality`
+/// (least aggressive/most sensitive) for anything unset or unrecognized —
+/// the safe choice, since the aggressive modes can silently stop detecting
+/// speech at all on a mic that isn't right next to your mouth (see
+/// `listen_for_utterance`'s doc comment).
+fn parse_vad_mode(s: &str) -> VadMode {
+    match s.trim().to_lowercase().as_str() {
+        "low_bitrate" | "low-bitrate" => VadMode::LowBitrate,
+        "aggressive" => VadMode::Aggressive,
+        "very_aggressive" | "very-aggressive" => VadMode::VeryAggressive,
+        _ => VadMode::Quality,
+    }
+}
+
 /// Waits for either wake path to trigger.
 ///
 /// Two detectors run over the same frames:
@@ -386,18 +498,23 @@ async fn wait_for_wake<S: FrameSource>(
     engine: &mut WakewordEngine,
     threshold: f32,
     debounce_frames: u32,
+    vad_mode: VadMode,
+    vocabulary_hints: &str,
     deps: &OrchestratorDeps,
 ) -> Result<WakeSignal, OrchestratorError> {
+    // Every call here starts a fresh listening session after a gap where
+    // `engine` wasn't fed any audio at all (the whole ack/listen/transcribe/
+    // generate/speak turn) — reset its streaming state, or its cached score
+    // from the *previous* wake (by definition at/above threshold) gets
+    // handed back verbatim for the first few frames of this call, phantom-
+    // firing a wake on nothing but stale state. See `WakewordEngine::reset`.
+    engine.reset()?;
     let mut debouncer = WakeDebouncer::new(threshold, debounce_frames);
-    // Same VAD settings as `listen_for_utterance` — see its comment for why
-    // `Quality` (measured: it catches ~76% of frames of quiet far-field
-    // speech vs ~59% for `VeryAggressive`, while still rejecting steady room
-    // noise at ~1%).
-    let mut segmenter = UtteranceSegmenter::new(
-        VadMode::Quality,
-        deps.trailing_silence_ms,
-        deps.min_speech_ms,
-    );
+    // Configurable via `/config`'s VAD level setting — see
+    // `parse_vad_mode`. Defaults to `Quality` (measured: it catches ~76% of
+    // frames of quiet far-field speech vs ~59% for `VeryAggressive`, while
+    // still rejecting steady room noise at ~1%), same as `listen_for_utterance`.
+    let mut segmenter = UtteranceSegmenter::new(vad_mode, deps.trailing_silence_ms, deps.min_speech_ms);
 
     // Peak wake-word score over a rolling window, logged at DEBUG so
     // "I said the wake word and nothing happened" stays diagnosable
@@ -435,7 +552,11 @@ async fn wait_for_wake<S: FrameSource>(
             continue;
         }
 
-        let transcription = match deps.asr.transcribe(i16_to_f32_normalized(&buf)).await {
+        let transcription = match deps
+            .asr
+            .transcribe(i16_to_f32_normalized(&buf), vocabulary_hints)
+            .await
+        {
             Ok(t) => t,
             Err(e) => {
                 // A failed transcription must not kill the hands-free loop —
@@ -458,49 +579,125 @@ async fn wait_for_wake<S: FrameSource>(
     }
 }
 
-/// What the robot says the moment it wakes, before it has heard the question.
-const ACK_PHRASE: &str = "Yes bos!";
+/// Diffusion denoising steps for TTS synthesis. Left at the value this
+/// pipeline shipped with — unlike `TTS_SPEED` below, this is a real
+/// quality/speed tradeoff (fewer steps measurably changes how the audio
+/// sounds, not just how long it takes), and that isn't something to tune
+/// blind without being able to listen to the result.
+const TTS_STEPS: usize = 8;
+/// Speech rate multiplier (>1.0 = faster). Nudged up from this pipeline's
+/// original 1.05: unlike `TTS_STEPS`, this only affects pacing, not the
+/// character of the voice, so it's a comparatively safe lever for "don't
+/// make me wait as long" — every response is a little shorter to both
+/// listen to and to synthesize (the diffusion latent is sized from the
+/// predicted, sped-up duration, so shorter audio is also less compute).
+const TTS_SPEED: f32 = 1.15;
 
-/// Plays the wake acknowledgement, synthesizing it at most once per voice.
+/// How often to poll [`PlaybackSink::is_drained`] while waiting for audio
+/// to finish. Cheap (one lock check), so this can be short without costing
+/// anything real.
+const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(30);
+
+/// Extra time to stay muted after the sink reports its buffer drained, to
+/// absorb the audio hardware's own output latency plus the room's acoustic
+/// reverb tail — neither of which "buffer drained" can see, since that's a
+/// software-side signal about the ring buffer, not the air.
+const PLAYBACK_DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+/// Waits until `playback` has actually finished outputting everything
+/// enqueued so far, then a fixed grace period.
 ///
-/// `ack_cache` holds `(voice_id, samples)`. It's keyed by voice so a voice
-/// changed via `/config` still takes effect on the next wake (architecture.md
-/// §8's hot-reload requirement) without paying for TTS on every single wake —
-/// that synthesis sat directly between the user finishing the wake word and
-/// hearing any response, so caching it is the single biggest latency win in
-/// the loop.
-async fn play_ack<P: PlaybackSink>(
-    deps: &OrchestratorDeps,
+/// `min_duration` (the nominal enqueued-audio length) is always waited out
+/// first — it's the *only* signal available for a sink that doesn't track
+/// real buffering (the browser `/ws/voice` sink, whose `is_drained` default
+/// is unconditionally `true`; see its doc comment). For the physical `cpal`
+/// sink this floor is essentially free — real playback reliably takes at
+/// least this long anyway — while the subsequent `is_drained` poll is what
+/// actually fixes the mic-hears-itself bug, since it can't finish early the
+/// way an elapsed-time estimate could.
+async fn wait_for_drain<P: PlaybackSink>(playback: &P, min_duration: Duration) {
+    tokio::time::sleep(min_duration).await;
+    while !playback.is_drained() {
+        tokio::time::sleep(DRAIN_POLL_INTERVAL).await;
+    }
+    tokio::time::sleep(PLAYBACK_DRAIN_GRACE).await;
+}
+
+/// Mutes the mic, enqueues `samples`, waits out their *real* playback
+/// completion (not an estimate), then unmutes.
+///
+/// Both callers (`play_ack`, `play_idle_earcon`) fire audio and, previously,
+/// returned immediately — leaving the state machine free to start listening
+/// again (`Listening`, or the next `wait_for_wake`) while that audio was
+/// still audibly playing. With no acoustic echo cancellation on this board,
+/// the mic then captured the tail of Fatih's *own* voice as if it were the
+/// user, which is exactly what produced garbled, wrong-language transcripts
+/// right after a wake or a timeout. Waiting for real completion here — not
+/// just muting, and not just sleeping for the nominal audio duration, which
+/// ignores the device's own output buffering — is what actually makes
+/// speaking and listening take turns instead of overlapping.
+async fn play_and_wait<S: FrameSource, P: PlaybackSink>(
+    mic: &S,
     playback: &P,
-    ack_cache: &mut Option<(String, Vec<f32>)>,
+    samples: Vec<f32>,
+    sample_rate: u32,
+) -> Result<(), OrchestratorError> {
+    mic.set_muted(true);
+    let duration = Duration::from_secs_f64(samples.len() as f64 / sample_rate as f64);
+    playback.enqueue(samples, sample_rate)?;
+    wait_for_drain(playback, duration).await;
+    mic.set_muted(false);
+    Ok(())
+}
+
+/// Plays the wake acknowledgement, synthesizing it at most once per
+/// voice+phrase combination.
+///
+/// `ack_cache` holds `(voice_id, phrase, samples)`. It's keyed by both so a
+/// voice *or* an ack phrase changed via `/config` still takes effect on the
+/// next wake (architecture.md §8's hot-reload requirement) without paying
+/// for TTS on every single wake — that synthesis sat directly between the
+/// user finishing the wake word and hearing any response, so caching it is
+/// the single biggest latency win in the loop.
+async fn play_ack<S: FrameSource, P: PlaybackSink>(
+    deps: &OrchestratorDeps,
+    mic: &S,
+    playback: &P,
+    ack_cache: &mut Option<(String, String, Vec<f32>)>,
 ) -> Result<(), OrchestratorError> {
     let config = deps.db.get_config().await?;
 
-    if let Some((cached_voice, samples)) = ack_cache.as_ref() {
-        if cached_voice == &config.tts_voice {
-            playback.enqueue(samples.clone(), deps.tts.sample_rate as u32)?;
-            return Ok(());
+    let samples = match ack_cache.as_ref() {
+        Some((cached_voice, cached_phrase, samples))
+            if cached_voice == &config.tts_voice && cached_phrase == &config.ack_phrase =>
+        {
+            samples.clone()
         }
-    }
-
-    let Some(style) = deps.voice_styles.get(&config.tts_voice).cloned() else {
-        tracing::warn!(voice = %config.tts_voice, "configured voice has no loaded style; skipping ack");
-        return Ok(());
+        _ => {
+            let Some(style) = deps.voice_styles.get(&config.tts_voice).cloned() else {
+                tracing::warn!(voice = %config.tts_voice, "configured voice has no loaded style; skipping ack");
+                return Ok(());
+            };
+            let samples = deps
+                .tts
+                .synthesize(config.ack_phrase.clone(), "id".to_string(), style, TTS_STEPS, TTS_SPEED)
+                .await?;
+            *ack_cache = Some((config.tts_voice.clone(), config.ack_phrase.clone(), samples.clone()));
+            samples
+        }
     };
-    let samples = deps
-        .tts
-        .synthesize(ACK_PHRASE.to_string(), "id".to_string(), style, 8, 1.05)
-        .await?;
-    *ack_cache = Some((config.tts_voice, samples.clone()));
-    playback.enqueue(samples, deps.tts.sample_rate as u32)?;
-    Ok(())
+
+    play_and_wait(mic, playback, samples, deps.tts.sample_rate as u32).await
 }
 
 /// A short two-tone chime (not synthesized speech) played when a wake was
 /// triggered but no usable speech followed within the idle timeout —
 /// PRD.md §5.1: "silently return to idle (with a short earcon, not dead
 /// silence)".
-fn play_idle_earcon<P: PlaybackSink>(playback: &P) -> Result<(), OrchestratorError> {
+async fn play_idle_earcon<S: FrameSource, P: PlaybackSink>(
+    mic: &S,
+    playback: &P,
+) -> Result<(), OrchestratorError> {
     const SAMPLE_RATE: u32 = 16_000;
     let mut samples = Vec::new();
     for &freq in &[880.0f32, 660.0] {
@@ -511,8 +708,7 @@ fn play_idle_earcon<P: PlaybackSink>(playback: &P) -> Result<(), OrchestratorErr
             samples.push((2.0 * std::f32::consts::PI * freq * t).sin() * 0.2 * fade);
         }
     }
-    playback.enqueue(samples, SAMPLE_RATE)?;
-    Ok(())
+    play_and_wait(mic, playback, samples, SAMPLE_RATE).await
 }
 
 async fn listen_for_utterance<S: FrameSource>(
@@ -520,18 +716,22 @@ async fn listen_for_utterance<S: FrameSource>(
     idle_timeout: Duration,
     trailing_silence_ms: u32,
     min_speech_ms: u32,
+    vad_mode: VadMode,
 ) -> Result<Option<Vec<i16>>, OrchestratorError> {
-    // `Quality` (webrtc-vad's least-aggressive/most-sensitive mode) — the
-    // wake word itself is caught by a robust trained neural classifier, but
-    // this stage hands off to webrtc-vad's much simpler heuristic VAD to
-    // find where your actual question starts/ends. `Aggressive` mode was
-    // tuned for filtering noisy telephony channels and requires a loud,
-    // close-talking signal to register as speech at all; on a mic that's a
-    // normal room-distance away it was frequently failing to detect real
-    // speech as speech, so `listen_for_utterance` just sat waiting until it
-    // silently idle-timed-out — the wake word fires, but nothing you say
-    // afterward gets picked up.
-    let mut segmenter = UtteranceSegmenter::new(VadMode::Quality, trailing_silence_ms, min_speech_ms);
+    // Configurable via `/config`'s VAD level setting — see `parse_vad_mode`.
+    // Defaults to `Quality` (webrtc-vad's least-aggressive/most-sensitive
+    // mode): the wake word itself is caught by a robust trained neural
+    // classifier, but this stage hands off to webrtc-vad's much simpler
+    // heuristic VAD to find where your actual question starts/ends.
+    // `Aggressive`/`VeryAggressive` were tuned for filtering noisy telephony
+    // channels and require a loud, close-talking signal to register as
+    // speech at all; on a mic that's a normal room-distance away those
+    // modes frequently fail to detect real speech as speech, so
+    // `listen_for_utterance` just sits waiting until it silently
+    // idle-times-out — the wake word fires, but nothing you say afterward
+    // gets picked up. Only raise this if your mic is very close-talking and
+    // you're getting false wakes/captures from room noise.
+    let mut segmenter = UtteranceSegmenter::new(vad_mode, trailing_silence_ms, min_speech_ms);
     let deadline = tokio::time::sleep(idle_timeout);
     tokio::pin!(deadline);
     // Hard ceiling independent of `is_in_speech()` — the `idle_timeout`
@@ -567,99 +767,58 @@ async fn listen_for_utterance<S: FrameSource>(
     }
 }
 
-enum SpeakOutcome {
-    Completed,
-    BargeIn,
-}
-
 /// Drives GENERATING+SPEAKING together: pulls LLM tokens, hands complete
 /// sentences to TTS as they're ready, and streams the resulting audio to the
-/// playback sink — while concurrently watching the mic for barge-in.
-#[allow(clippy::too_many_arguments)]
-async fn speak_response<S: FrameSource, P: PlaybackSink>(
-    mic: &mut S,
+/// playback sink.
+///
+/// No barge-in: the caller (`run_with`'s `Generating` arm) mutes the mic for
+/// this whole call and there's no AEC on this board, so an interrupt watch
+/// here could only ever react to Fatih's own voice, not the user's. Barge-in
+/// was tried and removed — see git history if echo cancellation ever makes
+/// it safe to bring back.
+async fn speak_response<P: PlaybackSink>(
     playback: &P,
     tts: &Arc<SharedTtsEngine>,
     style: Option<&Arc<Style>>,
     mut llm_rx: tokio::sync::mpsc::Receiver<Result<String, llm::LlmError>>,
-    barge_in_debounce_frames: u32,
     db: &Db,
     conversation_id: &str,
     rag_sources: &[rag::RagSource],
     deps: &OrchestratorDeps,
-) -> Result<SpeakOutcome, OrchestratorError> {
+) -> Result<(), OrchestratorError> {
     let mut chunker = SentenceChunker::new();
     let mut full_text = String::new();
+    // Nominal (not measured) total duration of everything enqueued so far —
+    // the floor `wait_for_drain` waits out before it starts polling for
+    // real completion; see its doc comment.
     let mut total_audio_secs = 0.0f64;
-    let started = Instant::now();
-    // Deliberately the *opposite* end of the scale from `listen_for_utterance`:
-    // barge-in interrupts the robot mid-sentence, so a false positive is far
-    // worse than a missed one, and there's no echo cancellation here — the
-    // robot's own voice reaches the mic. Measured on room noise,
-    // `VeryAggressive` is the only mode with a 0% false-speech rate (vs ~1%
-    // for `Quality`); at ~50 frames/s even 1% would trip the 3-frame
-    // debounce constantly and cut every answer short.
-    let mut vad_gate = VadGate::new(VadMode::VeryAggressive);
-    let mut barge_run = 0u32;
     let mut spoke = false;
 
-    // Barge-in detection shares the same "N consecutive frames" debounce
-    // idea as wake detection, guarding against a single spurious VAD frame
-    // (e.g. the robot's own voice bleeding into the mic without echo
-    // cancellation, which this v1 architecture doesn't implement) triggering
-    // a false interrupt.
-    macro_rules! check_barge_in {
-        ($frame:expr) => {{
-            let i16_frame = f32_to_i16_frame(&$frame);
-            if vad_gate.is_speech(&i16_frame).unwrap_or(false) {
-                barge_run += 1;
-            } else {
-                barge_run = 0;
-            }
-            if barge_run >= barge_in_debounce_frames {
-                tracing::info!("barge-in detected, interrupting playback");
-                playback.interrupt()?;
-                drop(llm_rx);
-                persist_assistant_message(db, conversation_id, &full_text, rag_sources).await?;
-                return Ok(SpeakOutcome::BargeIn);
-            }
-        }};
-    }
-
-    loop {
-        tokio::select! {
-            piece = llm_rx.recv() => {
-                match piece {
-                    Some(Ok(text)) => {
-                        full_text.push_str(&text);
-                        if let Some(tx) = &deps.response_tx {
-                            let _ = tx.send(text.clone());
+    while let Some(piece) = llm_rx.recv().await {
+        match piece {
+            Ok(text) => {
+                full_text.push_str(&text);
+                if let Some(tx) = &deps.response_tx {
+                    let _ = tx.send(text.clone());
+                }
+                for chunk_text in chunker.push(&text) {
+                    if let Some(style) = style {
+                        if !spoke {
+                            tracing::info!("generating voice... (speaking response)");
                         }
-                        for chunk_text in chunker.push(&text) {
-                            if let Some(style) = style {
-                                if !spoke {
-                                    tracing::info!("generating voice... (speaking response)");
-                                }
-                                let samples = tts.synthesize(chunk_text, "en".to_string(), Arc::clone(style), 8, 1.05).await?;
-                                total_audio_secs += samples.len() as f64 / tts.sample_rate as f64;
-                                if !spoke {
-                                    spoke = true;
-                                    emit_state(deps, State::Speaking);
-                                }
-                                playback.enqueue(samples, tts.sample_rate as u32)?;
-                            }
+                        let samples = tts.synthesize(chunk_text, "en".to_string(), Arc::clone(style), TTS_STEPS, TTS_SPEED).await?;
+                        total_audio_secs += samples.len() as f64 / tts.sample_rate as f64;
+                        if !spoke {
+                            spoke = true;
+                            emit_state(deps, State::Speaking);
                         }
+                        playback.enqueue(samples, tts.sample_rate as u32)?;
                     }
-                    Some(Err(e)) => {
-                        tracing::error!(error = %e, "generation error");
-                        break;
-                    }
-                    None => break,
                 }
             }
-            frame = mic.recv() => {
-                let frame = frame.ok_or(OrchestratorError::MicStreamClosed)?;
-                check_barge_in!(frame);
+            Err(e) => {
+                tracing::error!(error = %e, "generation error");
+                break;
             }
         }
     }
@@ -667,7 +826,7 @@ async fn speak_response<S: FrameSource, P: PlaybackSink>(
 
     if let Some(remaining) = chunker.flush() {
         if let Some(style) = style {
-            let samples = tts.synthesize(remaining, "en".to_string(), Arc::clone(style), 8, 1.05).await?;
+            let samples = tts.synthesize(remaining, "en".to_string(), Arc::clone(style), TTS_STEPS, TTS_SPEED).await?;
             total_audio_secs += samples.len() as f64 / tts.sample_rate as f64;
             if !spoke {
                 emit_state(deps, State::Speaking);
@@ -679,28 +838,17 @@ async fn speak_response<S: FrameSource, P: PlaybackSink>(
     persist_assistant_message(db, conversation_id, &full_text, rag_sources).await?;
     tracing::info!("finishing playback...");
 
-    // Wait for the queued audio to actually finish playing (approximated
-    // from total enqueued duration vs. wall-clock elapsed since we started
-    // enqueueing, rather than a true playback-drained signal from `audio`)
-    // — still watching for barge-in during this tail window.
-    loop {
-        let elapsed = started.elapsed().as_secs_f64();
-        let remaining = total_audio_secs - elapsed;
-        if remaining <= 0.0 {
-            tracing::info!("finished speaking, listening for wake word again");
-            return Ok(SpeakOutcome::Completed);
-        }
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs_f64(remaining)) => {
-                tracing::info!("finished speaking, listening for wake word again");
-                return Ok(SpeakOutcome::Completed);
-            }
-            frame = mic.recv() => {
-                let frame = frame.ok_or(OrchestratorError::MicStreamClosed)?;
-                check_barge_in!(frame);
-            }
-        }
-    }
+    // Wait for the queued audio to actually finish playing. Previously this
+    // compared wall-clock time elapsed since *generation started* against
+    // total synthesized-audio duration, which undercounts real playback
+    // time whenever TTS synthesis is slower than realtime — common enough
+    // on this board that it was regularly unmuting the mic while audio was
+    // still physically coming out of the speaker. `wait_for_drain` waits
+    // out the nominal duration as a floor, then polls the sink's real
+    // drained-buffer signal, so it can't finish early.
+    wait_for_drain(playback, Duration::from_secs_f64(total_audio_secs)).await;
+    tracing::info!("finished speaking, listening for wake word again");
+    Ok(())
 }
 
 async fn persist_assistant_message(

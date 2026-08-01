@@ -1,8 +1,14 @@
 //! Streaming sentence-boundary chunker for the LLM token stream, per
 //! architecture.md §5. Buffers incoming text pieces and emits complete
-//! chunks as soon as a sentence boundary (or comma fallback) is found.
+//! chunks as soon as a sentence or clause boundary is found.
+//!
+//! Splitting only on `.`/`!`/`?` made the first audio wait for an entire
+//! sentence to finish generating, which on this board can be several
+//! seconds of dead air before TTS even starts. Clause punctuation (`,`,
+//! `;`, `:`, standalone `-`/em dash) is a natural place to also start
+//! synthesizing: the chunk still reads as a complete phrase, but the next
+//! clause can keep generating while it plays.
 
-const MAX_WORDS_BEFORE_COMMA_FALLBACK: usize = 30;
 const MIN_CHUNK_WORDS: usize = 3;
 
 const ABBREVIATIONS: &[&str] = &[
@@ -69,19 +75,19 @@ impl SentenceChunker {
         }
     }
 
+    /// Earliest boundary (sentence-ender or clause punctuation, whichever
+    /// comes first in the buffer) that leaves at least `MIN_CHUNK_WORDS` on
+    /// its near side. Clause boundaries are considered unconditionally, not
+    /// just as a fallback for long run-ons — the whole point is to start
+    /// synthesizing the first clause as early as possible.
     fn find_split_point(&self) -> Option<usize> {
-        for boundary in self.sentence_ender_boundaries() {
+        let mut boundaries = self.sentence_ender_boundaries();
+        boundaries.extend(self.clause_boundaries());
+        boundaries.sort_unstable();
+        for boundary in boundaries {
             let candidate = self.buffer[..boundary].trim();
             if word_count(candidate) >= MIN_CHUNK_WORDS {
                 return Some(boundary);
-            }
-        }
-        if word_count(&self.buffer) > MAX_WORDS_BEFORE_COMMA_FALLBACK {
-            for boundary in self.comma_boundaries() {
-                let candidate = self.buffer[..boundary].trim();
-                if word_count(candidate) >= MIN_CHUNK_WORDS {
-                    return Some(boundary);
-                }
             }
         }
         None
@@ -111,12 +117,29 @@ impl SentenceChunker {
         boundaries
     }
 
-    fn comma_boundaries(&self) -> Vec<usize> {
-        self.buffer
-            .char_indices()
-            .filter(|(_, c)| *c == ',')
-            .map(|(idx, c)| idx + c.len_utf8())
-            .collect()
+    /// Clause-level punctuation: comma, semicolon, colon, and a standalone
+    /// dash (em/en dash, or a `-` with whitespace on both sides — not a
+    /// hyphen inside a word like "well-known" or a negative number).
+    fn clause_boundaries(&self) -> Vec<usize> {
+        let chars: Vec<char> = self.buffer.chars().collect();
+        let mut boundaries = Vec::new();
+        let mut byte_pos = 0;
+        for (i, &c) in chars.iter().enumerate() {
+            let char_len = c.len_utf8();
+            let is_clause_punct = match c {
+                ',' | ';' | ':' | '\u{2014}' | '\u{2013}' => true,
+                '-' => {
+                    chars.get(i.wrapping_sub(1)).is_some_and(|p| p.is_whitespace())
+                        && chars.get(i + 1).is_some_and(|n| n.is_whitespace())
+                }
+                _ => false,
+            };
+            if is_clause_punct {
+                boundaries.push(byte_pos + char_len);
+            }
+            byte_pos += char_len;
+        }
+        boundaries
     }
 }
 
@@ -182,6 +205,46 @@ mod tests {
         let chunks = c.push(&text);
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].ends_with(','));
+    }
+
+    #[test]
+    fn splits_early_on_comma_not_just_at_sentence_end() {
+        let mut c = SentenceChunker::new();
+        let chunks = c.push("First we will check the weather, then we will go outside.");
+        assert_eq!(
+            chunks,
+            vec![
+                "First we will check the weather,".to_string(),
+                "then we will go outside.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn splits_on_semicolon_and_colon() {
+        let mut c = SentenceChunker::new();
+        let chunks = c.push("Here is the plan: do this first; then do that next.");
+        assert_eq!(
+            chunks,
+            vec![
+                "Here is the plan:".to_string(),
+                "do this first;".to_string(),
+                "then do that next.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn splits_on_standalone_dash_but_not_hyphenated_word() {
+        let mut c = SentenceChunker::new();
+        let chunks = c.push("It was a well-known fact - everyone agreed on it.");
+        assert_eq!(
+            chunks,
+            vec![
+                "It was a well-known fact -".to_string(),
+                "everyone agreed on it.".to_string(),
+            ]
+        );
     }
 
     #[test]

@@ -16,3 +16,10 @@ wakeword_classifier_filename = "fatih_v1.onnx"
 tts_model_dir = "models/tts"
 embedding_model_path = "models/embedding/model.onnx"
 embedding_tokenizer_path = "models/embedding/tokenizer.json"
+
+[audio]
+# Physical devices for hands-free mode, matched by case-insensitive substring
+# of the device name (run: cargo test -p audio --test device_probe -- --ignored
+# --nocapture  to list them). Empty = system default.
+input_device = "USB Audio"
+output_device = "USB Audio"

@@ -159,9 +159,9 @@ async fn handle_chat(mut socket: WebSocket, state: AppState) {
 /// Client -> server control messages for the continuous `/ws/voice`
 /// session: the browser streams raw PCM continuously between `StartSession`
 /// and `StopSession` (no more push-to-talk) — the server runs the exact
-/// same wake-word/VAD/barge-in state machine as the physical hands-free
-/// loop (`orchestrator::run_with`), just sourced from/sinked to this
-/// WebSocket instead of `cpal`.
+/// same wake-word/VAD state machine as the physical hands-free loop
+/// (`orchestrator::run_with`), just sourced from/sinked to this WebSocket
+/// instead of `cpal`.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ClientVoiceMessage {
@@ -177,7 +177,6 @@ enum OutgoingVoiceEvent {
     State(&'static str),
     Transcript(String),
     ResponseToken(String),
-    Interrupt,
     AudioChunk {
         seq: u32,
         sample_rate: u32,
@@ -195,12 +194,6 @@ impl orchestrator::PlaybackSink for WsPlaybackSink {
         let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.tx
             .send(OutgoingVoiceEvent::AudioChunk { seq, sample_rate, samples })
-            .map_err(|_| orchestrator::OrchestratorError::SessionClosed)
-    }
-
-    fn interrupt(&self) -> Result<(), orchestrator::OrchestratorError> {
-        self.tx
-            .send(OutgoingVoiceEvent::Interrupt)
             .map_err(|_| orchestrator::OrchestratorError::SessionClosed)
     }
 }
@@ -230,9 +223,8 @@ struct VoiceSession {
 impl VoiceSession {
     /// Re-chunks incoming samples into exactly `vad::FRAME_SAMPLES`-length
     /// frames before forwarding — every consumer in `orchestrator`
-    /// (wake-word scoring, VAD, barge-in detection) requires that exact,
-    /// fixed frame size, matching what `audio::MicStream` guarantees for
-    /// the physical mic.
+    /// (wake-word scoring, VAD) requires that exact, fixed frame size,
+    /// matching what `audio::MicStream` guarantees for the physical mic.
     fn push_audio(&mut self, incoming: &[f32]) {
         self.pcm_buffer.extend_from_slice(incoming);
         while self.pcm_buffer.len() >= vad::FRAME_SAMPLES {
@@ -270,7 +262,6 @@ fn start_voice_session(state: AppState, out_tx: mpsc::UnboundedSender<OutgoingVo
         rag_index: Arc::clone(&state.rag_index),
         wakeword_paths: state.wakeword_paths.clone(),
         wake_debounce_frames: 2,
-        barge_in_debounce_frames: 3,
         trailing_silence_ms: 600,
         min_speech_ms: 200,
         status_tx: Some(status_tx),
@@ -339,10 +330,6 @@ async fn run_voice_writer(
             }
             OutgoingVoiceEvent::ResponseToken(text) => {
                 let msg = serde_json::json!({"type": "response_token", "text": text});
-                ws_tx.send(WsMessage::Text(msg.to_string().into())).await.is_ok()
-            }
-            OutgoingVoiceEvent::Interrupt => {
-                let msg = serde_json::json!({"type": "interrupt"});
                 ws_tx.send(WsMessage::Text(msg.to_string().into())).await.is_ok()
             }
             OutgoingVoiceEvent::AudioChunk { seq, sample_rate, samples } => {
@@ -436,6 +423,80 @@ fn orchestrator_state_label(state: orchestrator::State) -> &'static str {
 async fn send_state(socket: &mut WebSocket, value: &str) -> bool {
     let msg = serde_json::json!({"type": "state", "value": value});
     socket.send(WsMessage::Text(msg.to_string().into())).await.is_ok()
+}
+
+/// Read-only view of the *physical* hands-free loop (USB mic + speaker) for
+/// the `/handsfree` page: state changes, what it heard, and its reply tokens.
+///
+/// Unlike `/ws/voice` this starts nothing and streams no audio — the physical
+/// loop runs for the whole life of the process, independent of whether any
+/// browser is watching, so this is purely an observer. That's what makes it
+/// safe to open in several tabs at once.
+pub async fn ws_handsfree(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_handsfree(socket, state))
+}
+
+async fn handle_handsfree(socket: WebSocket, state: AppState) {
+    use futures_util::{SinkExt, StreamExt};
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut status_rx = state.orchestrator_status.subscribe();
+    let mut transcript_rx = state.handsfree_transcript.subscribe();
+    let mut response_rx = state.handsfree_response.subscribe();
+
+    let initial = serde_json::json!({
+        "type": "status",
+        "running": state.handsfree.is_running(),
+        "error": state.handsfree.error(),
+        "input_device": state.handsfree.input_device,
+    });
+    if ws_tx
+        .send(WsMessage::Text(initial.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    loop {
+        let frame = tokio::select! {
+            state_change = status_rx.recv() => match state_change {
+                Ok(s) => serde_json::json!({
+                    "type": "state",
+                    "value": orchestrator_state_label(s)
+                }),
+                // `Lagged` just means this tab fell behind a burst; keep going.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            },
+            transcript = transcript_rx.recv() => match transcript {
+                Ok(text) => serde_json::json!({"type": "transcript", "text": text}),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            },
+            token = response_rx.recv() => match token {
+                Ok(text) => serde_json::json!({"type": "response_token", "text": text}),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            },
+            incoming = ws_rx.next() => {
+                // The client never sends anything meaningful; this arm exists
+                // so a closed socket ends the task instead of leaking it.
+                match incoming {
+                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                    _ => continue,
+                }
+            }
+        };
+
+        if ws_tx
+            .send(WsMessage::Text(frame.to_string().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
 }
 
 async fn handle_status(mut socket: WebSocket, state: AppState) {

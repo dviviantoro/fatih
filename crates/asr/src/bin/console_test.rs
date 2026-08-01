@@ -26,7 +26,10 @@ async fn main() {
         audio::record_seconds(Duration::from_secs(seconds)).expect("failed to record audio");
     println!("captured {} samples, transcribing...", samples.len());
 
-    let result = engine.transcribe(samples).await.expect("transcription failed");
+    let result = engine
+        .transcribe(samples, "")
+        .await
+        .expect("transcription failed");
 
     println!("raw: {}", result.raw);
     match result.filtered {

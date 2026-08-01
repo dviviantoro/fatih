@@ -23,6 +23,7 @@
   <div class="links">
     <a href="/chat">Chat</a>
     <a href="/voice">Voice</a>
+    <a href="/handsfree">Hands-free</a>
     <a href="/knowledge">Knowledge</a>
     <a href="/config" class="current">Config</a>
   </div>
@@ -44,6 +45,32 @@
           <button type="button" class="btn-secondary" id="preview-btn">▶ Preview</button>
         </div>
       </div>
+      <div class="field">
+        <label for="speaker_volume">Speaker volume</label>
+        <p class="hint">Gain applied to everything sent to the speaker. 1.00 = unchanged, 0.00 = mute.
+          Takes effect on the next wake, no restart needed.</p>
+        <div class="row"><input type="range" id="speaker_volume" min="0" max="1.5" step="0.05"><output id="speaker_volume_out"></output></div>
+      </div>
+      <div class="field">
+        <label for="ack_phrase">Wake acknowledgement phrase</label>
+        <p class="hint">What Fatih says the instant it wakes, before it has heard your question.
+          Synthesized once and cached, so a change here takes effect on the next wake.</p>
+        <input type="text" id="ack_phrase" maxlength="100">
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Models</legend>
+      <p class="hint">Model paths are not hot-reloadable — a change here takes effect the next
+        time <code>fatih-server</code> restarts, not immediately.</p>
+      <div class="field">
+        <label for="llm_model_path">LLM model (.gguf)</label>
+        <select id="llm_model_path"></select>
+      </div>
+      <div class="field">
+        <label for="embedding_model_path">Embedding model (.onnx)</label>
+        <select id="embedding_model_path"></select>
+      </div>
     </fieldset>
 
     <fieldset>
@@ -57,6 +84,20 @@
         <label for="wake_threshold">Wake sensitivity threshold</label>
         <p class="hint">Higher = fewer false wakes, but may require speaking more clearly.</p>
         <div class="row"><input type="range" id="wake_threshold" min="0" max="1" step="0.01"><output id="wake_threshold_out"></output></div>
+      </div>
+      <div class="field">
+        <label for="vad_mode">Voice detection (VAD) level</label>
+        <p class="hint">How aggressively background noise is rejected while listening for the wake
+          phrase and your question. <strong>Quality</strong> (least aggressive) is most sensitive to
+          quiet or far-from-the-mic speech and is the right default for most rooms. Raise this only
+          if a noisy room is causing false wakes or your questions keep getting cut off — the more
+          aggressive levels need louder, closer-talking speech to register as speech at all.</p>
+        <select id="vad_mode">
+          <option value="quality">Quality (most sensitive, default)</option>
+          <option value="low_bitrate">Low bitrate</option>
+          <option value="aggressive">Aggressive</option>
+          <option value="very_aggressive">Very aggressive (least sensitive)</option>
+        </select>
       </div>
     </fieldset>
 
@@ -72,6 +113,22 @@
       <div class="field">
         <label for="rag_chunk_top_k">Chunks retrieved per answer</label>
         <input type="number" id="rag_chunk_top_k" min="1" max="20">
+      </div>
+      <div class="field">
+        <label for="vocabulary_hints">Vocabulary hints</label>
+        <p class="hint">Comma-separated words the speech recognizer often mishears (names, places,
+          jargon). Every transcript is fuzzy-checked word-by-word against this list, so close
+          misheard spellings get snapped to the one you list here &mdash; e.g. entering
+          <code>Tazakka</code> corrects "tajaka", "tazaja", and similar near-misses to "Tazakka".</p>
+        <input type="text" id="vocabulary_hints" placeholder="e.g. Tazakka, Jombang">
+      </div>
+      <div class="field">
+        <label for="extraction_prompt">Document extraction prompt</label>
+        <p class="hint">System prompt used to extract entities/topics/keywords/summary from each
+          document chunk during ingestion. It must keep asking for the same JSON schema
+          (<code>entities</code>, <code>topics</code>, <code>keywords</code>, <code>summary</code>)
+          or extraction will silently fall back to empty metadata per chunk.</p>
+        <textarea id="extraction_prompt" rows="8"></textarea>
       </div>
     </fieldset>
 

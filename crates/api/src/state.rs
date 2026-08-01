@@ -1,5 +1,45 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::config::ModelSettings;
+
+/// Liveness of the physical (USB mic/speaker) hands-free loop, surfaced to
+/// the `/handsfree` page so a missing or misconfigured audio device shows up
+/// in the UI as an explanation instead of the page just sitting there silent.
+pub struct HandsFreeStatus {
+    running: AtomicBool,
+    /// Why it stopped, if it did.
+    error: Mutex<Option<String>>,
+    pub input_device: String,
+    pub output_device: String,
+}
+
+impl HandsFreeStatus {
+    pub fn new(input_device: String, output_device: String) -> Self {
+        Self {
+            running: AtomicBool::new(true),
+            error: Mutex::new(None),
+            input_device,
+            output_device,
+        }
+    }
+
+    pub fn set_stopped(&self, reason: String) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Ok(mut slot) = self.error.lock() {
+            *slot = Some(reason);
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|e| e.clone())
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -26,4 +66,15 @@ pub struct AppState {
     /// plain HTTP (an insecure context, where `navigator.mediaDevices` is
     /// unavailable) can redirect themselves to the HTTPS listener.
     pub tls_port: u16,
+    /// Live feed of what the *physical* hands-free loop heard, for the
+    /// `/handsfree` page. Broadcast (not mpsc) so several tabs can watch the
+    /// one loop at once.
+    pub handsfree_transcript: tokio::sync::broadcast::Sender<String>,
+    /// Live feed of the physical loop's reply tokens, same rationale.
+    pub handsfree_response: tokio::sync::broadcast::Sender<String>,
+    pub handsfree: Arc<HandsFreeStatus>,
+    /// `config.toml`'s `[models]` section, kept around so `/api/models` can
+    /// scan the LLM/embedding model directories for `/config`'s selection
+    /// dropdowns without re-reading and re-parsing `config.toml`.
+    pub models: ModelSettings,
 }

@@ -84,6 +84,7 @@ name = "api"
 version = "0.1.0"
 dependencies = [
  "asr",
+ "audio",
  "axum",
  "axum-server",
  "db",
@@ -173,6 +174,7 @@ version = "0.1.0"
 dependencies = [
  "audio",
  "hound",
+ "libc",
  "regex",
  "reqwest",
  "serde",

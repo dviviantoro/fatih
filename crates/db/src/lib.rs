@@ -114,6 +114,25 @@ impl Db {
                     .remove("rag_chunk_top_k")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(4),
+                speaker_volume: map
+                    .remove("speaker_volume")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1.0),
+                llm_model_path: map.remove("llm_model_path").unwrap_or_default(),
+                embedding_model_path: map.remove("embedding_model_path").unwrap_or_default(),
+                extraction_prompt: map
+                    .remove("extraction_prompt")
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_EXTRACTION_PROMPT.to_string()),
+                vad_mode: map
+                    .remove("vad_mode")
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "quality".to_string()),
+                ack_phrase: map
+                    .remove("ack_phrase")
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "Yes bos!".to_string()),
+                vocabulary_hints: map.remove("vocabulary_hints").unwrap_or_default(),
             })
         })
         .await
@@ -139,6 +158,27 @@ impl Db {
             }
             if let Some(v) = update.rag_chunk_top_k {
                 set_config_value(&tx, "rag_chunk_top_k", &v.to_string())?;
+            }
+            if let Some(v) = update.speaker_volume {
+                set_config_value(&tx, "speaker_volume", &v.to_string())?;
+            }
+            if let Some(v) = &update.llm_model_path {
+                set_config_value(&tx, "llm_model_path", v)?;
+            }
+            if let Some(v) = &update.embedding_model_path {
+                set_config_value(&tx, "embedding_model_path", v)?;
+            }
+            if let Some(v) = &update.extraction_prompt {
+                set_config_value(&tx, "extraction_prompt", v)?;
+            }
+            if let Some(v) = &update.vad_mode {
+                set_config_value(&tx, "vad_mode", v)?;
+            }
+            if let Some(v) = &update.ack_phrase {
+                set_config_value(&tx, "ack_phrase", v)?;
+            }
+            if let Some(v) = &update.vocabulary_hints {
+                set_config_value(&tx, "vocabulary_hints", v)?;
             }
             tx.commit()?;
             Ok(())

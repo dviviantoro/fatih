@@ -30,6 +30,22 @@ use crate::state::AppState;
 /// startup and we just log a warning — the rest of the server (text chat,
 /// browser voice) keeps working normally.
 #[allow(clippy::too_many_arguments)]
+/// Bridges the orchestrator's per-session `mpsc` outputs onto process-wide
+/// `broadcast` channels, so any number of `/handsfree` browser tabs can watch
+/// the single physical loop without competing for one receiver.
+fn forward_to_broadcast(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    tx: tokio::sync::broadcast::Sender<String>,
+) {
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            // Errors here just mean nobody is watching right now.
+            let _ = tx.send(msg);
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_orchestrator(
     wakeword_paths: orchestrator::WakewordPaths,
     db: db::Db,
@@ -40,7 +56,16 @@ fn spawn_orchestrator(
     embedder: Arc<rag::SharedEmbeddingEngine>,
     rag_index: Arc<tokio::sync::RwLock<rag::RetrievalIndex>>,
     status_tx: tokio::sync::broadcast::Sender<orchestrator::State>,
+    transcript_bcast: tokio::sync::broadcast::Sender<String>,
+    response_bcast: tokio::sync::broadcast::Sender<String>,
+    devices: audio::DeviceSelection,
+    handsfree: Arc<state::HandsFreeStatus>,
 ) -> tokio::task::JoinHandle<()> {
+    let (transcript_tx, transcript_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (response_tx, response_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    forward_to_broadcast(transcript_rx, transcript_bcast);
+    forward_to_broadcast(response_rx, response_bcast);
+
     let deps = orchestrator::OrchestratorDeps {
         db,
         llm,
@@ -51,21 +76,24 @@ fn spawn_orchestrator(
         rag_index,
         wakeword_paths,
         wake_debounce_frames: 2,
-        barge_in_debounce_frames: 3,
         trailing_silence_ms: 600,
         min_speech_ms: 200,
         status_tx: Some(status_tx),
-        transcript_tx: None,
-        response_tx: None,
+        transcript_tx: Some(transcript_tx),
+        response_tx: Some(response_tx),
     };
 
     tokio::spawn(async move {
         tracing::info!("starting hands-free orchestrator loop");
-        if let Err(e) = orchestrator::run(deps).await {
-            tracing::warn!(
-                error = %e,
-                "hands-free orchestrator loop stopped (expected if no mic/speaker is attached)"
-            );
+        match orchestrator::run(deps, devices).await {
+            Ok(()) => handsfree.set_stopped("hands-free loop exited".to_string()),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "hands-free orchestrator loop stopped (expected if no mic/speaker is attached)"
+                );
+                handsfree.set_stopped(e.to_string());
+            }
         }
     })
 }
@@ -184,21 +212,87 @@ fn init_logging() {
 async fn main() {
     init_logging();
 
+    // No CLI framework — one boolean flag doesn't need one. `--headless`
+    // (or `-H`) skips the web server and browser UI entirely: just the
+    // physical hands-free loop, for running unattended on the robot itself
+    // (see `start.sh`, which is the friendlier way to invoke this).
+    let headless = std::env::args().any(|a| a == "--headless" || a == "-H");
+    tracing::info!(headless, "starting fatih-server");
+
     let settings =
         Settings::load("config.toml", "config.example.toml").expect("failed to load config.toml");
 
     let db = db::Db::open(&settings.database.path).expect("failed to open database");
 
+    // Claim the port *before* loading ~3 GB of models. A second instance
+    // otherwise spends a minute loading, then dies deep inside CUDA with
+    // "unable to allocate CUDA0 buffer" — which reads like a broken GPU or a
+    // too-small model rather than "the old one is still running". Failing
+    // here instead makes the actual cause obvious and costs nothing.
+    let addr = format!("{}:{}", settings.server.host, settings.server.port);
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            tracing::error!(
+                "port {addr} is already in use — another fatih-server is probably still \
+                 running. Stop it first (pkill -f fatih-server), or change [server] port \
+                 in config.toml."
+            );
+            std::process::exit(1);
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to bind {addr}");
+            std::process::exit(1);
+        }
+    };
+
+    // Model paths are deliberately NOT hot-reloadable (CLAUDE.md) — a
+    // `/config` selection only takes effect on the next restart, which is
+    // why this is read once, here, rather than threaded through as live
+    // config. Empty override = keep config.toml's default.
+    let startup_config = db.get_config().await.expect("failed to read app_config");
+    let llm_gguf_path = if startup_config.llm_model_path.trim().is_empty() {
+        settings.models.llm_gguf_path.clone()
+    } else {
+        tracing::info!(
+            path = %startup_config.llm_model_path,
+            "using LLM model selected via /config (overrides config.toml)"
+        );
+        startup_config.llm_model_path.clone()
+    };
+    let embedding_model_path = if startup_config.embedding_model_path.trim().is_empty() {
+        settings.models.embedding_model_path.clone()
+    } else {
+        tracing::info!(
+            path = %startup_config.embedding_model_path,
+            "using embedding model selected via /config (overrides config.toml)"
+        );
+        startup_config.embedding_model_path.clone()
+    };
+
     tracing::info!(
-        path = %settings.models.llm_gguf_path,
+        path = %llm_gguf_path,
         "loading LLM model (this can take a while on first load)"
     );
-    let llm_engine = llm::LlmEngine::load(
-        Path::new(&settings.models.llm_gguf_path),
+    let llm_engine = match llm::LlmEngine::load(
+        Path::new(&llm_gguf_path),
         999,
         NonZeroU32::new(4096).expect("4096 is nonzero"),
-    )
-    .expect("failed to load LLM model");
+    ) {
+        Ok(engine) => engine,
+        Err(e) => {
+            // The GPU shares system RAM on Jetson, so "out of memory" here
+            // usually means another process is holding it, not that the
+            // model is too big for the board.
+            tracing::error!(
+                error = %e,
+                "failed to load the LLM model. On this board the GPU shares system RAM, so \
+                 this is most often caused by another process still holding memory — check \
+                 with: ps -eo pid,rss,cmd --sort=-rss | head"
+            );
+            std::process::exit(1);
+        }
+    };
     let llm_engine = Arc::new(llm_engine);
     tracing::info!("LLM model loaded");
 
@@ -230,7 +324,7 @@ async fn main() {
 
     tracing::info!("loading RAG embedding model");
     let embedding_engine = rag::EmbeddingEngine::load(
-        Path::new(&settings.models.embedding_model_path),
+        Path::new(&embedding_model_path),
         Path::new(&settings.models.embedding_tokenizer_path),
     )
     .expect("failed to load embedding model");
@@ -255,39 +349,112 @@ async fn main() {
     };
 
     let (orchestrator_status, _) = tokio::sync::broadcast::channel(16);
-
-    let state = AppState {
-        db: db.clone(),
-        llm: Arc::clone(&llm_engine),
-        asr: Arc::clone(&asr_engine),
-        tts: Arc::clone(&tts_engine),
-        voice_styles: Arc::clone(&voice_styles),
-        orchestrator_status: orchestrator_status.clone(),
-        embedder: Arc::clone(&embedder),
-        rag_index: Arc::clone(&rag_index),
-        wakeword_paths: wakeword_paths.clone(),
-        tls_port: settings.server.tls_port,
-    };
+    let (handsfree_transcript, _) = tokio::sync::broadcast::channel::<String>(64);
+    let (handsfree_response, _) = tokio::sync::broadcast::channel::<String>(256);
+    let audio_devices = settings.audio.selection();
+    let handsfree = Arc::new(state::HandsFreeStatus::new(
+        settings.audio.input_device.clone(),
+        settings.audio.output_device.clone(),
+    ));
 
     let orchestrator_handle = spawn_orchestrator(
-        wakeword_paths,
+        wakeword_paths.clone(),
+        db.clone(),
+        Arc::clone(&llm_engine),
+        Arc::clone(&asr_engine),
+        Arc::clone(&tts_engine),
+        Arc::clone(&voice_styles),
+        Arc::clone(&embedder),
+        Arc::clone(&rag_index),
+        orchestrator_status.clone(),
+        handsfree_transcript.clone(),
+        handsfree_response.clone(),
+        audio_devices,
+        Arc::clone(&handsfree),
+    );
+
+    if headless {
+        // No HTTP/HTTPS, no web UI, no Swagger — just the hands-free loop,
+        // for running unattended on the robot itself. `listener` is kept
+        // alive (never dropped) for the rest of the process's life purely
+        // as the single-instance guard from the early bind above; nothing
+        // ever accepts a connection on it.
+        tracing::info!(
+            "headless mode: hands-free loop only, no web server/UI (stop with Ctrl+C or SIGTERM)"
+        );
+        let _listener_guard = listener;
+        shutdown_signal().await;
+    } else {
+        run_web_server(
+            settings, addr, listener, db, llm_engine, asr_engine, tts_engine, voice_styles,
+            orchestrator_status, embedder, rag_index, wakeword_paths, handsfree_transcript,
+            handsfree_response, handsfree,
+        )
+        .await;
+    }
+
+    // Drop the last references to `asr`/`llm`/etc. so subprocess children
+    // (whisper-server, spawned with `kill_on_drop`) actually get killed —
+    // `kill_on_drop` only fires on a real Rust `Drop`, which a bare
+    // external SIGTERM/SIGKILL never triggers, so without this graceful
+    // shutdown path every dev-loop restart orphaned a ~800MB whisper-server
+    // process on this already memory-constrained device.
+    orchestrator_handle.abort();
+    let _ = orchestrator_handle.await;
+    tracing::info!("shutdown complete");
+}
+
+/// Builds and serves the axum app (REST + WebSocket + browser UI + Swagger)
+/// over HTTP and HTTPS until a shutdown signal arrives. Split out of `main`
+/// purely so `--headless` can skip all of it (and the TLS cert
+/// load/generate that comes with it) without a deeply nested `if`.
+#[allow(clippy::too_many_arguments)]
+async fn run_web_server(
+    settings: Settings,
+    addr: String,
+    listener: tokio::net::TcpListener,
+    db: db::Db,
+    llm_engine: Arc<llm::LlmEngine>,
+    asr_engine: Arc<asr::AsrEngine>,
+    tts_engine: Arc<tts::SharedTtsEngine>,
+    voice_styles: Arc<HashMap<String, Arc<tts::Style>>>,
+    orchestrator_status: tokio::sync::broadcast::Sender<orchestrator::State>,
+    embedder: Arc<rag::SharedEmbeddingEngine>,
+    rag_index: Arc<tokio::sync::RwLock<rag::RetrievalIndex>>,
+    wakeword_paths: orchestrator::WakewordPaths,
+    handsfree_transcript: tokio::sync::broadcast::Sender<String>,
+    handsfree_response: tokio::sync::broadcast::Sender<String>,
+    handsfree: Arc<state::HandsFreeStatus>,
+) {
+    let state = AppState {
         db,
-        llm_engine,
-        asr_engine,
-        tts_engine,
+        llm: llm_engine,
+        asr: asr_engine,
+        tts: tts_engine,
         voice_styles,
+        orchestrator_status,
         embedder,
         rag_index,
-        orchestrator_status,
-    );
+        wakeword_paths,
+        tls_port: settings.server.tls_port,
+        handsfree_transcript,
+        handsfree_response,
+        handsfree,
+        models: settings.models.clone(),
+    };
 
     let app = Router::new()
         .route("/api/health", get(routes::health::get_health))
         .route("/api/server-info", get(routes::health::get_server_info))
         .route(
+            "/api/handsfree/status",
+            get(routes::health::get_handsfree_status),
+        )
+        .route(
             "/api/config",
             get(routes::config::get_config).put(routes::config::update_config),
         )
+        .route("/api/models", get(routes::config::list_models))
         .route(
             "/api/documents",
             get(routes::documents::list_documents).post(routes::documents::upload_document),
@@ -317,10 +484,17 @@ async fn main() {
         .route("/ws/chat", get(ws::ws_chat))
         .route("/ws/voice", get(ws::ws_voice))
         .route("/ws/status", get(ws::ws_status))
+        .route("/ws/handsfree", get(ws::ws_handsfree))
         .route(
             "/voice",
             get(|| async {
                 axum::response::Html(include_str!("../../../web/static/voice.html"))
+            }),
+        )
+        .route(
+            "/handsfree",
+            get(|| async {
+                axum::response::Html(include_str!("../../../web/static/handsfree.html"))
             }),
         )
         .route(
@@ -346,10 +520,9 @@ async fn main() {
         .fallback_service(ServeDir::new("web/static"))
         .layer(TraceLayer::new_for_http());
 
-    let addr = format!("{}:{}", settings.server.host, settings.server.port);
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .expect("failed to bind listener");
+    // `listener` was already bound at startup, before the models loaded, so
+    // that a duplicate instance fails immediately instead of after a long
+    // load — see the bind near the top of `main`.
 
     // HTTPS alongside plain HTTP: browsers only grant `getUserMedia` mic
     // access on a secure context (`https://` or `http://localhost`), so
@@ -382,14 +555,4 @@ async fn main() {
     if let Err(e) = https_result {
         tracing::error!(error = %e, "https server error");
     }
-
-    // Drop the last references to `asr`/`llm`/etc. so subprocess children
-    // (whisper-server, spawned with `kill_on_drop`) actually get killed —
-    // `kill_on_drop` only fires on a real Rust `Drop`, which a bare
-    // external SIGTERM/SIGKILL never triggers, so without this graceful
-    // shutdown path every dev-loop restart orphaned a ~800MB whisper-server
-    // process on this already memory-constrained device.
-    orchestrator_handle.abort();
-    let _ = orchestrator_handle.await;
-    tracing::info!("shutdown complete");
 }

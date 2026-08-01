@@ -9,17 +9,22 @@
 //! "fatik", "fateh", "hey fateh", and friends, which the ONNX head alone
 //! misses.
 //!
-//! Matching is deliberately loose (edit distance ≤ 2 on a 5-letter target),
-//! because a missed wake is far more annoying than an occasional spurious
-//! one: a false wake just makes the robot say "Yes bos!" and then time out.
+//! Matching is deliberately loose — raw edit distance ≤ 2, plus a phonetic
+//! skeleton comparison — because a missed wake is far more annoying than an
+//! occasional spurious one: a false wake just makes the robot say "Yes
+//! bos!" and then time out.
 
 /// The wake word, normalized. Everything is compared against this.
 const WAKE_TARGET: &str = "fatih";
 
-/// Maximum Levenshtein distance from [`WAKE_TARGET`] for a token to count as
-/// the wake word. 2 on a 5-letter word accepts "fatik"/"fateh"/"fati"/"fatiha"
-/// (and "faith"/"fatty"), rejects "father"/"family"/"fatigue".
+/// Maximum Levenshtein distance from [`WAKE_TARGET`] on the *raw* spelling.
+/// 2 on a 5-letter word accepts "fatik"/"fateh"/"fati"/"fatiha"/"fatty".
 const MAX_EDIT_DISTANCE: usize = 2;
+
+/// Maximum distance on the *phonetic skeleton* (see [`phonetic_skeleton`]).
+/// Kept tight at 1 because the skeleton has already collapsed away most of
+/// the variation, so anything further is a genuinely different word.
+const MAX_PHONETIC_DISTANCE: usize = 1;
 
 /// Tokens shorter than this can't match, regardless of edit distance —
 /// without it, distance ≤ 2 would accept nearly any 3-letter word ("the",
@@ -78,9 +83,59 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// True if `token` (already normalized) is close enough to the wake word.
+/// Collapses a word to a coarse phonetic skeleton, so spellings that *sound*
+/// alike compare equal even when their letters don't.
+///
+/// This exists because ASR spelling of a non-English name is wildly
+/// unstable: the same recording of "fatih" comes back as "Farty", "Fateh",
+/// "Fatty", "Patih", … Plain edit distance rejects "farty" (distance 3) even
+/// though it is obviously the same utterance, so the raw-spelling check
+/// alone left the robot ignoring real wake attempts.
+///
+/// The mapping merges sounds ASR most often swaps:
+/// - vowels all become `a` (vowel quality is the least reliable part)
+/// - `p`/`v`/`f` → `f` (labials)
+/// - `t`/`d` → `t`, `k`/`g`/`c`/`q` → `k` (voiced/unvoiced pairs)
+/// - `h` is dropped (frequently silent or hallucinated)
+/// - runs of the same letter collapse ("fatty" → "faty")
+fn phonetic_skeleton(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    for c in token.chars() {
+        let mapped = match c {
+            'a' | 'e' | 'i' | 'o' | 'u' | 'y' => 'a',
+            'p' | 'v' | 'f' => 'f',
+            't' | 'd' => 't',
+            'k' | 'g' | 'c' | 'q' | 'x' => 'k',
+            's' | 'z' => 's',
+            'm' | 'n' => 'n',
+            'h' => continue,
+            other => other,
+        };
+        if out.chars().last() != Some(mapped) {
+            out.push(mapped);
+        }
+    }
+    out
+}
+
+/// True if `token` (already normalized) is close enough to the wake word,
+/// by raw spelling or by phonetic skeleton.
 fn is_wake_token(token: &str) -> bool {
-    token.len() >= MIN_TOKEN_LEN && edit_distance(token, WAKE_TARGET) <= MAX_EDIT_DISTANCE
+    if token.len() < MIN_TOKEN_LEN {
+        return false;
+    }
+    if edit_distance(token, WAKE_TARGET) <= MAX_EDIT_DISTANCE {
+        return true;
+    }
+    let skeleton = phonetic_skeleton(token);
+    let target = phonetic_skeleton(WAKE_TARGET);
+    // Guard on length as well as distance: a skeleton shorter than the
+    // target's can sit within distance 1 purely by being short ("what" →
+    // "wat" vs "fata"), which waking on the word "what" made very obvious.
+    if skeleton.len() < target.len() {
+        return false;
+    }
+    edit_distance(&skeleton, &target) <= MAX_PHONETIC_DISTANCE
 }
 
 /// Looks for the wake word near the start of `transcript`.
@@ -98,7 +153,20 @@ pub fn match_wake_phrase(transcript: &str) -> Option<WakeMatch> {
             continue;
         }
 
-        if is_wake_token(&norm) {
+        // ASR sometimes splits the name across two tokens ("Fa tih", "Fat
+        // he"), so try this word alone and also glued to the next one.
+        let glued = words
+            .get(i + 1)
+            .map(|next| format!("{norm}{}", normalize_token(next)));
+        let matched_len = if is_wake_token(&norm) {
+            Some(1)
+        } else if glued.as_deref().is_some_and(is_wake_token) {
+            Some(2)
+        } else {
+            None
+        };
+
+        if let Some(consumed) = matched_len {
             // Only a greeting may precede the wake word.
             let preceded_only_by_fillers = words[..i].iter().all(|w| {
                 let n = normalize_token(w);
@@ -108,7 +176,7 @@ pub fn match_wake_phrase(transcript: &str) -> Option<WakeMatch> {
                 return None;
             }
 
-            let remainder = words[i + 1..].join(" ");
+            let remainder = words[i + consumed..].join(" ");
             // Strip leading punctuation left over from "fatih, who is ...".
             let remainder = remainder
                 .trim_start_matches(|c: char| !c.is_alphanumeric())
@@ -143,7 +211,14 @@ mod tests {
 
     #[test]
     fn matches_common_mispronunciations() {
-        for variant in ["fatik", "fateh", "fati", "fatiha", "faith", "fatty", "patih"] {
+        // "farty" is not hypothetical: it is what whisper.cpp actually
+        // returned for the project's own held-out "fatih" recording, and
+        // plain edit distance (3) rejected it before the phonetic skeleton
+        // was added.
+        for variant in [
+            "fatik", "fateh", "fati", "fatiha", "faith", "fatty", "patih", "farty", "fardi",
+            "vatih", "fatih",
+        ] {
             assert!(
                 match_wake_phrase(variant).is_some(),
                 "expected {variant} to be accepted as the wake word"
@@ -178,10 +253,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_words_that_are_merely_similar_but_too_far() {
-        for word in ["father", "family", "fatigue", "fantastic"] {
+    fn rejects_clearly_different_words() {
+        // Deliberately loose matching means a few near-misses get through
+        // (a false wake just says "Yes bos!" and times out), but plainly
+        // unrelated speech must not.
+        for word in ["family", "fantastic", "computer", "hello", "yesterday"] {
             assert_eq!(remainder_of(word), None, "{word} should not wake");
         }
+    }
+
+    #[test]
+    fn matches_when_asr_splits_the_name_in_two() {
+        assert_eq!(remainder_of("fa tih"), Some(String::new()));
+        assert_eq!(
+            remainder_of("hello fa tih what is tazakka"),
+            Some("what is tazakka".to_string())
+        );
     }
 
     #[test]

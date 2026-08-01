@@ -35,11 +35,37 @@ pub struct ModelSettings {
     pub embedding_tokenizer_path: String,
 }
 
+/// Which physical audio devices the hands-free loop should open, matched by
+/// case-insensitive substring of the device name. Empty means "system
+/// default", which is often wrong: on the Jetson the ALSA default input is a
+/// 2ch/48kHz device, while a plugged-in USB microphone enumerates
+/// separately, so hands-free mode captures nothing useful until this points
+/// at the real mic.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AudioSettings {
+    #[serde(default)]
+    pub input_device: String,
+    #[serde(default)]
+    pub output_device: String,
+}
+
+impl AudioSettings {
+    pub fn selection(&self) -> audio::DeviceSelection {
+        audio::DeviceSelection {
+            input: Some(self.input_device.clone()),
+            output: Some(self.output_device.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
     pub server: ServerSettings,
     pub database: DatabaseSettings,
     pub models: ModelSettings,
+    /// Optional: omitting the whole `[audio]` section keeps system defaults.
+    #[serde(default)]
+    pub audio: AudioSettings,
 }
 
 impl Settings {

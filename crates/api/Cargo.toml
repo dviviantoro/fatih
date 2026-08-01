@@ -18,6 +18,7 @@ db.workspace = true
 llm.workspace = true
 tts.workspace = true
 asr.workspace = true
+audio.workspace = true
 orchestrator.workspace = true
 rag.workspace = true
 hound = "3.5"
