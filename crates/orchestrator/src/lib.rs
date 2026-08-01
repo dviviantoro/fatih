@@ -52,7 +52,16 @@ const MAX_NOISE_RETRIES: u32 = 2;
 /// that long is a genuinely long wait; this only shortens the worst case
 /// (a verbose answer), since normal short answers already stop at EOS well
 /// before either cap.
-const VOICE_MAX_TOKENS: i32 = 200;
+///
+/// Lowered from 200: a real reported wait ("finishing playback..." to
+/// "finished speaking" 33 seconds apart) traced back to a response that ran
+/// most of the way to the 200-token cap — not a bug, genuinely that much
+/// synthesized audio queued up. `system_prompt` already asks the model for
+/// "1 to 3 sentences unless more detail is asked for", but a hard cap is the
+/// only *guaranteed* bound when it doesn't stop on its own. 120 tokens is
+/// still generous for that (roughly 90 words) while keeping the worst case
+/// well under a minute of Indonesian speech.
+const VOICE_MAX_TOKENS: i32 = 120;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OrchestratorError {
@@ -132,6 +141,25 @@ impl PlaybackSink for PlaybackQueue {
     }
 }
 
+/// Lets the one physical speaker be shared as a [`PlaybackSink`] across
+/// several independent callers at once — the physical wake-word loop
+/// ([`run`]) and any number of `/ptt` phone-mic sessions all want their
+/// replies to come out of the same USB speaker, but there can only be one
+/// underlying `cpal` output stream/[`PlaybackQueue`] for that device.
+/// `PlaybackQueue`'s own methods already take `&self` (its queue/volume are
+/// internally synchronized), so this just delegates through the `Arc`.
+impl PlaybackSink for std::sync::Arc<PlaybackQueue> {
+    fn enqueue(&self, samples: Vec<f32>, sample_rate: u32) -> Result<(), OrchestratorError> {
+        PlaybackQueue::enqueue(self, samples, sample_rate).map_err(OrchestratorError::from)
+    }
+    fn set_volume(&self, volume: f32) {
+        PlaybackQueue::set_volume(self, volume);
+    }
+    fn is_drained(&self) -> bool {
+        PlaybackQueue::is_drained(self)
+    }
+}
+
 #[derive(Clone)]
 pub struct WakewordPaths {
     pub melspectrogram: std::path::PathBuf,
@@ -167,16 +195,22 @@ pub struct OrchestratorDeps {
     pub response_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
-/// Runs the hands-free loop against the physical `cpal` mic/speaker,
-/// forever (or until a fatal I/O error). Intended for the server's
-/// background hands-free task — see [`run_with`] for the browser-session
-/// equivalent.
+/// Runs the hands-free loop against the physical `cpal` mic and the shared
+/// physical speaker, forever (or until a fatal I/O error). Intended for the
+/// server's background hands-free task — see [`run_with`] for the
+/// browser-session equivalent.
+///
+/// `playback` is passed in (not opened here) because it's shared with any
+/// `/ptt` phone-mic sessions too — there is exactly one physical speaker, so
+/// exactly one `PlaybackQueue`/`cpal` output stream may own it; opening a
+/// second one for the same device would either fail outright or fight the
+/// first for the hardware.
 pub async fn run(
     deps: OrchestratorDeps,
     devices: audio::DeviceSelection,
+    playback: std::sync::Arc<PlaybackQueue>,
 ) -> Result<(), OrchestratorError> {
     let mic = MicStream::start_with(vad::FRAME_SAMPLES, &devices)?;
-    let playback = PlaybackQueue::start_with(&devices)?;
     run_with(deps, mic, playback).await
 }
 
@@ -443,6 +477,119 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
     }
 }
 
+/// Runs one push-to-talk turn: a client (the `/ptt` phone-mic page) has
+/// already delimited the whole utterance itself by holding then releasing
+/// its button, so unlike [`run_with`] this skips `wait_for_wake` and
+/// `listen_for_utterance` entirely — there's no wake word to detect and no
+/// VAD silence-timeout to find the end of speech, both of which push-to-talk
+/// makes redundant by construction. Goes straight to
+/// Transcribing → Routing → Generating → Speaking, reusing the exact same
+/// RAG/response-cap/TTS-chunking pipeline `run_with`'s `Generating` arm uses,
+/// so behavior (and config) stays identical between "say fatih" and "hold
+/// the button" — just the trigger differs.
+///
+/// No ack phrase either: the button press *is* the acknowledgement (the UI
+/// shows "recording" immediately), so skipping it removes a full TTS
+/// round-trip of latency that only exists to cover for the fact that a
+/// spoken wake word gives no other feedback.
+pub async fn handle_ptt_turn<P: PlaybackSink>(
+    deps: &OrchestratorDeps,
+    playback: &P,
+    pcm16: Vec<i16>,
+    conversation_id: &mut Option<String>,
+) -> Result<(), OrchestratorError> {
+    emit_state(deps, State::Transcribing);
+    let config = deps.db.get_config().await?;
+    // `run_with`'s `IdleListening` arm is what normally applies this on the
+    // wake-word path — that state is never entered here (there's no wake
+    // loop running on this path at all), so without this the saved
+    // `speaker_volume` would silently never reach the speaker for
+    // push-to-talk turns.
+    playback.set_volume(config.speaker_volume as f32);
+    tracing::debug!(volume = config.speaker_volume, "applied speaker_volume for push-to-talk turn");
+    let samples_f32 = i16_to_f32_normalized(&pcm16);
+    let transcription = deps
+        .asr
+        .transcribe(samples_f32, &config.vocabulary_hints)
+        .await?;
+
+    let Some(user_text) = transcription.filtered.filter(|t| !t.trim().is_empty()) else {
+        tracing::info!(
+            raw = %transcription.raw,
+            "push-to-talk utterance was empty/noise after filtering"
+        );
+        emit_state(deps, State::IdleListening);
+        return Ok(());
+    };
+    tracing::info!(heard = %user_text, "transcribed (push-to-talk)");
+    if let Some(tx) = &deps.transcript_tx {
+        let _ = tx.send(user_text.clone());
+    }
+
+    emit_state(deps, State::Routing);
+    tracing::info!("checking knowledge base for relevant context...");
+    let index_guard = deps.rag_index.read().await;
+    let rag_context = rag::build_context(
+        &deps.embedder,
+        &index_guard,
+        config.rag_document_similarity_threshold as f32,
+        config.rag_chunk_top_k as usize,
+        &user_text,
+    )
+    .await;
+    drop(index_guard);
+    if rag_context.used_rag() {
+        tracing::info!(
+            chunks = rag_context.sources.len(),
+            "found relevant document context"
+        );
+    } else {
+        tracing::info!("no relevant documents found; answering from general knowledge");
+    }
+
+    emit_state(deps, State::Generating);
+    let conv_id = get_or_create_conversation(&deps.db, conversation_id).await?;
+    let gen_config = GenerationConfig {
+        max_tokens: VOICE_MAX_TOKENS,
+        ..GenerationConfig::default()
+    };
+    let chat_messages = build_chat_messages(
+        &deps.db,
+        &deps.llm,
+        &conv_id,
+        &user_text,
+        &rag_context,
+        gen_config.max_tokens,
+    )
+    .await?;
+    deps.db
+        .create_message(
+            &conv_id,
+            MessageRole::User,
+            user_text.clone(),
+            Some(transcription.raw),
+            rag_context.used_rag(),
+        )
+        .await?;
+
+    let rx = deps.llm.generate_chat_stream(&chat_messages, gen_config)?;
+    let style = deps.voice_styles.get(&config.tts_voice).cloned();
+    speak_response(
+        playback,
+        &deps.tts,
+        style.as_ref(),
+        rx,
+        &deps.db,
+        &conv_id,
+        &rag_context.sources,
+        deps,
+    )
+    .await?;
+
+    emit_state(deps, State::IdleListening);
+    Ok(())
+}
+
 fn emit_state(deps: &OrchestratorDeps, state: State) {
     tracing::debug!(?state, "orchestrator state transition");
     if let Some(tx) = &deps.status_tx {
@@ -592,6 +739,18 @@ const TTS_STEPS: usize = 8;
 /// listen to and to synthesize (the diffusion latent is sized from the
 /// predicted, sped-up duration, so shorter audio is also less compute).
 const TTS_SPEED: f32 = 1.15;
+
+/// Language passed to TTS for spoken responses. `text::preprocess_text`
+/// (see the `tts` crate) applies per-language phonemization/number-reading
+/// rules, so forcing the wrong one for a whole chunk mispronounces it
+/// wholesale — not a subtle effect. This was previously hardcoded to `"en"`
+/// while `play_ack`'s ack phrase used `"id"`, so every spoken *answer* was
+/// phonemized as English even though `AppConfig.system_prompt` defaults the
+/// LLM to replying in Bahasa Indonesia — heard as garbled/mixed-sounding
+/// speech. `AppConfig.system_prompt` still tells the LLM to match whatever
+/// language the user spoke, but the *TTS* pronunciation language is fixed
+/// here to the project's default rather than detected per response.
+const RESPONSE_TTS_LANG: &str = "id";
 
 /// How often to poll [`PlaybackSink::is_drained`] while waiting for audio
 /// to finish. Cheap (one lock check), so this can be short without costing
@@ -806,7 +965,7 @@ async fn speak_response<P: PlaybackSink>(
                         if !spoke {
                             tracing::info!("generating voice... (speaking response)");
                         }
-                        let samples = tts.synthesize(chunk_text, "en".to_string(), Arc::clone(style), TTS_STEPS, TTS_SPEED).await?;
+                        let samples = tts.synthesize(chunk_text, RESPONSE_TTS_LANG.to_string(), Arc::clone(style), TTS_STEPS, TTS_SPEED).await?;
                         total_audio_secs += samples.len() as f64 / tts.sample_rate as f64;
                         if !spoke {
                             spoke = true;
@@ -826,7 +985,7 @@ async fn speak_response<P: PlaybackSink>(
 
     if let Some(remaining) = chunker.flush() {
         if let Some(style) = style {
-            let samples = tts.synthesize(remaining, "en".to_string(), Arc::clone(style), TTS_STEPS, TTS_SPEED).await?;
+            let samples = tts.synthesize(remaining, RESPONSE_TTS_LANG.to_string(), Arc::clone(style), TTS_STEPS, TTS_SPEED).await?;
             total_audio_secs += samples.len() as f64 / tts.sample_rate as f64;
             if !spoke {
                 emit_state(deps, State::Speaking);

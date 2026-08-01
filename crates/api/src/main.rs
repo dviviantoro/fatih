@@ -59,6 +59,7 @@ fn spawn_orchestrator(
     transcript_bcast: tokio::sync::broadcast::Sender<String>,
     response_bcast: tokio::sync::broadcast::Sender<String>,
     devices: audio::DeviceSelection,
+    playback: Arc<audio::PlaybackQueue>,
     handsfree: Arc<state::HandsFreeStatus>,
 ) -> tokio::task::JoinHandle<()> {
     let (transcript_tx, transcript_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -85,7 +86,7 @@ fn spawn_orchestrator(
 
     tokio::spawn(async move {
         tracing::info!("starting hands-free orchestrator loop");
-        match orchestrator::run(deps, devices).await {
+        match orchestrator::run(deps, devices, playback).await {
             Ok(()) => handsfree.set_stopped("hands-free loop exited".to_string()),
             Err(e) => {
                 tracing::warn!(
@@ -217,7 +218,19 @@ async fn main() {
     // physical hands-free loop, for running unattended on the robot itself
     // (see `start.sh`, which is the friendlier way to invoke this).
     let headless = std::env::args().any(|a| a == "--headless" || a == "-H");
-    tracing::info!(headless, "starting fatih-server");
+    // Web server stays on (so a phone can reach `/ptt`), but the physical
+    // USB mic/speaker hands-free loop is skipped — otherwise it would sit
+    // there also listening for "fatih" on the robot's own mic at the same
+    // time as the phone, competing for the same conversation.
+    let phone_mic_only = std::env::args().any(|a| a == "--phone-mic" || a == "-P");
+    if headless && phone_mic_only {
+        tracing::error!(
+            "--headless and --phone-mic are mutually exclusive: phone-mic mode needs the web \
+             server to serve the /ptt page, but --headless disables the web server entirely."
+        );
+        std::process::exit(1);
+    }
+    tracing::info!(headless, phone_mic_only, "starting fatih-server");
 
     let settings =
         Settings::load("config.toml", "config.example.toml").expect("failed to load config.toml");
@@ -357,21 +370,63 @@ async fn main() {
         settings.audio.output_device.clone(),
     ));
 
-    let orchestrator_handle = spawn_orchestrator(
-        wakeword_paths.clone(),
-        db.clone(),
-        Arc::clone(&llm_engine),
-        Arc::clone(&asr_engine),
-        Arc::clone(&tts_engine),
-        Arc::clone(&voice_styles),
-        Arc::clone(&embedder),
-        Arc::clone(&rag_index),
-        orchestrator_status.clone(),
-        handsfree_transcript.clone(),
-        handsfree_response.clone(),
-        audio_devices,
-        Arc::clone(&handsfree),
-    );
+    // Opened once, here, and shared (not opened separately by `orchestrator::run`
+    // or per `/ptt` session) — there is exactly one physical speaker, so exactly
+    // one `PlaybackQueue`/`cpal` output stream may own it. This is what makes
+    // "/ptt phone mic, physical speaker" possible: the phone supplies the mic
+    // audio, but the reply is enqueued onto this same queue the physical
+    // hands-free loop would otherwise use, so it comes out of the robot's own
+    // speaker either way. `None` (e.g. no speaker attached, this dev machine)
+    // just means the physical hands-free loop and `/ptt` replies are both
+    // unavailable — the rest of the server (text chat, browser `/voice`,
+    // which plays through the browser's own speaker) keeps working.
+    let physical_playback = match audio::PlaybackQueue::start_with(&audio_devices) {
+        Ok(pq) => Some(Arc::new(pq)),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "failed to open the physical speaker (expected if none is attached) — the \
+                 physical hands-free loop and /ptt reply audio will be unavailable"
+            );
+            None
+        }
+    };
+
+    let orchestrator_handle = if phone_mic_only {
+        tracing::info!(
+            "phone-mic mode: physical USB hands-free loop disabled — open the /ptt page on a \
+             phone on the same network to use it as the mic instead"
+        );
+        handsfree.set_stopped(
+            "disabled: server started in phone-mic mode (./start.sh phone-mic) — the physical \
+             USB mic/speaker loop is intentionally off so it doesn't compete with the phone mic"
+                .to_string(),
+        );
+        None
+    } else {
+        match physical_playback.clone() {
+            Some(playback) => Some(spawn_orchestrator(
+                wakeword_paths.clone(),
+                db.clone(),
+                Arc::clone(&llm_engine),
+                Arc::clone(&asr_engine),
+                Arc::clone(&tts_engine),
+                Arc::clone(&voice_styles),
+                Arc::clone(&embedder),
+                Arc::clone(&rag_index),
+                orchestrator_status.clone(),
+                handsfree_transcript.clone(),
+                handsfree_response.clone(),
+                audio_devices,
+                playback,
+                Arc::clone(&handsfree),
+            )),
+            None => {
+                handsfree.set_stopped("no physical speaker attached".to_string());
+                None
+            }
+        }
+    };
 
     if headless {
         // No HTTP/HTTPS, no web UI, no Swagger — just the hands-free loop,
@@ -388,7 +443,7 @@ async fn main() {
         run_web_server(
             settings, addr, listener, db, llm_engine, asr_engine, tts_engine, voice_styles,
             orchestrator_status, embedder, rag_index, wakeword_paths, handsfree_transcript,
-            handsfree_response, handsfree,
+            handsfree_response, handsfree, physical_playback,
         )
         .await;
     }
@@ -399,8 +454,10 @@ async fn main() {
     // external SIGTERM/SIGKILL never triggers, so without this graceful
     // shutdown path every dev-loop restart orphaned a ~800MB whisper-server
     // process on this already memory-constrained device.
-    orchestrator_handle.abort();
-    let _ = orchestrator_handle.await;
+    if let Some(handle) = orchestrator_handle {
+        handle.abort();
+        let _ = handle.await;
+    }
     tracing::info!("shutdown complete");
 }
 
@@ -425,6 +482,7 @@ async fn run_web_server(
     handsfree_transcript: tokio::sync::broadcast::Sender<String>,
     handsfree_response: tokio::sync::broadcast::Sender<String>,
     handsfree: Arc<state::HandsFreeStatus>,
+    physical_playback: Option<Arc<audio::PlaybackQueue>>,
 ) {
     let state = AppState {
         db,
@@ -440,6 +498,7 @@ async fn run_web_server(
         handsfree_transcript,
         handsfree_response,
         handsfree,
+        physical_playback,
         models: settings.models.clone(),
     };
 
@@ -483,12 +542,19 @@ async fn run_web_server(
         )
         .route("/ws/chat", get(ws::ws_chat))
         .route("/ws/voice", get(ws::ws_voice))
+        .route("/ws/ptt", get(ws::ws_ptt))
         .route("/ws/status", get(ws::ws_status))
         .route("/ws/handsfree", get(ws::ws_handsfree))
         .route(
             "/voice",
             get(|| async {
                 axum::response::Html(include_str!("../../../web/static/voice.html"))
+            }),
+        )
+        .route(
+            "/ptt",
+            get(|| async {
+                axum::response::Html(include_str!("../../../web/static/ptt.html"))
             }),
         )
         .route(

@@ -77,4 +77,11 @@ pub struct AppState {
     /// scan the LLM/embedding model directories for `/config`'s selection
     /// dropdowns without re-reading and re-parsing `config.toml`.
     pub models: ModelSettings,
+    /// The physical USB speaker, shared with the physical hands-free loop
+    /// (if it's running) — `/ptt` phone-mic sessions enqueue their replies
+    /// here too, so "mic on the phone" still means "speaker on the robot".
+    /// `None` if no physical speaker was available at startup (e.g. no
+    /// hardware attached, a dev machine); `/ptt` reports that to the client
+    /// instead of silently doing nothing.
+    pub physical_playback: Option<Arc<audio::PlaybackQueue>>,
 }

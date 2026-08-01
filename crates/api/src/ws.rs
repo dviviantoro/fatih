@@ -182,6 +182,9 @@ enum OutgoingVoiceEvent {
         sample_rate: u32,
         samples: Vec<f32>,
     },
+    /// A problem the client should show, but that doesn't close the
+    /// connection (e.g. `/ptt` with no physical speaker attached).
+    Error(String),
 }
 
 struct WsPlaybackSink {
@@ -351,6 +354,10 @@ async fn run_voice_writer(
                 let end = serde_json::json!({"type": "audio_chunk_end", "seq": seq});
                 ws_tx.send(WsMessage::Text(end.to_string().into())).await.is_ok()
             }
+            OutgoingVoiceEvent::Error(message) => {
+                let msg = serde_json::json!({"type": "error", "message": message});
+                ws_tx.send(WsMessage::Text(msg.to_string().into())).await.is_ok()
+            }
         };
         if !ok {
             break;
@@ -402,6 +409,160 @@ async fn handle_voice(socket: WebSocket, state: AppState) {
     if let Some(s) = session.take() {
         s.stop();
     }
+    writer_task.abort();
+}
+
+/// Client -> server control messages for `/ws/ptt`: the phone-mic
+/// push-to-talk page. Unlike `/ws/voice`'s continuous stream, audio only
+/// flows between `Press` and `Release` — holding the button *is* the wake
+/// signal, so there's no wake-word/VAD state machine on this path at all;
+/// see `orchestrator::handle_ptt_turn`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClientPttMessage {
+    Press,
+    Release,
+}
+
+pub async fn ws_ptt(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ptt(socket, state))
+}
+
+/// Drives one `/ws/ptt` connection: buffers raw PCM between `Press` and
+/// `Release`, then runs one `orchestrator::handle_ptt_turn` per release —
+/// reusing `OutgoingVoiceEvent`/`run_voice_writer` from `/ws/voice` for live
+/// state/transcript/response events, but with its own simple
+/// press/release-driven loop instead of `orchestrator::run_with`'s wake-word
+/// state machine (there is no wake word or VAD end-of-utterance detection to
+/// run here — the button already delimits the utterance).
+///
+/// Unlike `/ws/voice`, the reply audio does *not* come back over this
+/// WebSocket: the phone supplies the mic, but the reply is enqueued onto
+/// `state.physical_playback` — the same physical USB speaker the robot's own
+/// hands-free loop uses — so "mic on the phone" doesn't also mean "speaker
+/// on the phone".
+async fn handle_ptt(socket: WebSocket, state: AppState) {
+    use futures_util::StreamExt;
+
+    let (ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<OutgoingVoiceEvent>();
+    let writer_task = tokio::spawn(run_voice_writer(ws_tx, out_rx));
+
+    let _ = out_tx.send(OutgoingVoiceEvent::State("idle"));
+
+    let Some(playback) = state.physical_playback.clone() else {
+        let _ = out_tx.send(OutgoingVoiceEvent::Error(
+            "No physical speaker is available on the server, so there's nowhere for Fatih's \
+             reply to play. Attach a USB speaker and restart the server to use the phone mic."
+                .to_string(),
+        ));
+        // Keep the socket open (rather than closing outright) so the error
+        // banner has time to reach the client before the connection drops.
+        while ws_rx.next().await.is_some() {}
+        writer_task.abort();
+        return;
+    };
+
+    let (transcript_tx, mut transcript_rx) = mpsc::unbounded_channel::<String>();
+    let (response_tx, mut response_rx) = mpsc::unbounded_channel::<String>();
+    let (status_tx, mut status_rx) = tokio::sync::broadcast::channel::<orchestrator::State>(16);
+
+    let transcript_out_tx = out_tx.clone();
+    let transcript_task = tokio::spawn(async move {
+        while let Some(t) = transcript_rx.recv().await {
+            if transcript_out_tx.send(OutgoingVoiceEvent::Transcript(t)).is_err() {
+                break;
+            }
+        }
+    });
+    let response_out_tx = out_tx.clone();
+    let response_task = tokio::spawn(async move {
+        while let Some(t) = response_rx.recv().await {
+            if response_out_tx.send(OutgoingVoiceEvent::ResponseToken(t)).is_err() {
+                break;
+            }
+        }
+    });
+    let status_out_tx = out_tx.clone();
+    let status_task = tokio::spawn(async move {
+        while let Ok(s) = status_rx.recv().await {
+            if status_out_tx
+                .send(OutgoingVoiceEvent::State(orchestrator_state_label(s)))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let deps = orchestrator::OrchestratorDeps {
+        db: state.db.clone(),
+        llm: Arc::clone(&state.llm),
+        asr: Arc::clone(&state.asr),
+        tts: Arc::clone(&state.tts),
+        voice_styles: Arc::clone(&state.voice_styles),
+        embedder: Arc::clone(&state.embedder),
+        rag_index: Arc::clone(&state.rag_index),
+        wakeword_paths: state.wakeword_paths.clone(),
+        // Unused on this path (no wait_for_wake/listen_for_utterance call
+        // ever happens here) but required to construct `OrchestratorDeps`.
+        wake_debounce_frames: 2,
+        trailing_silence_ms: 600,
+        min_speech_ms: 200,
+        status_tx: Some(status_tx),
+        transcript_tx: Some(transcript_tx),
+        response_tx: Some(response_tx),
+    };
+
+    let mut conversation_id: Option<String> = None;
+    let mut recording = false;
+    let mut pcm_buffer: Vec<f32> = Vec::new();
+
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            WsMessage::Binary(bytes) => {
+                if recording {
+                    pcm_buffer.extend(
+                        bytes
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                    );
+                }
+            }
+            WsMessage::Text(text) => match serde_json::from_str::<ClientPttMessage>(&text) {
+                Ok(ClientPttMessage::Press) => {
+                    recording = true;
+                    pcm_buffer.clear();
+                }
+                Ok(ClientPttMessage::Release) => {
+                    recording = false;
+                    let samples = std::mem::take(&mut pcm_buffer);
+                    let pcm16: Vec<i16> = samples
+                        .iter()
+                        .map(|&s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+                        .collect();
+                    if let Err(e) = orchestrator::handle_ptt_turn(
+                        &deps,
+                        &playback,
+                        pcm16,
+                        &mut conversation_id,
+                    )
+                    .await
+                    {
+                        tracing::error!(error = %e, "push-to-talk turn failed");
+                        let _ = out_tx.send(OutgoingVoiceEvent::State("idle"));
+                    }
+                }
+                Err(_) => {}
+            },
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    transcript_task.abort();
+    response_task.abort();
+    status_task.abort();
     writer_task.abort();
 }
 

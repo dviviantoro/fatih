@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fatih — Phone Mic</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  .hero { text-align: center; padding: 1.5rem 0 0.5rem; }
+  #state {
+    display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.95rem; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.05em; padding: 0.45rem 1.1rem; border-radius: 999px;
+    background: var(--surface-2); border: 1px solid var(--border); box-shadow: var(--shadow-sm);
+  }
+  #state .dot { width: 0.55rem; height: 0.55rem; border-radius: 999px; background: var(--text-faint); }
+  .talk-wrap { display: flex; justify-content: center; margin: 2rem 0 1.25rem; }
+  #talk-btn {
+    width: 9rem; height: 9rem; border-radius: 999px; border: none; cursor: pointer;
+    background: var(--accent); color: white; font-size: 1.05rem; font-weight: 700;
+    box-shadow: var(--shadow); transition: transform 0.1s ease, background 0.15s ease;
+    touch-action: none; -webkit-user-select: none; user-select: none;
+  }
+  #talk-btn:active, #talk-btn.active {
+    background: var(--danger); transform: scale(0.96); box-shadow: 0 0 0 10px var(--danger-soft);
+  }
+  #talk-btn:disabled { background: var(--text-faint); cursor: not-allowed; box-shadow: none; }
+  .subtext { color: var(--text-muted); font-size: 0.85rem; max-width: 26rem; margin: 0.5rem auto 0; }
+  #error-banner {
+    display: none; margin: 1.25rem 0; padding: 0.8rem 1rem; border-radius: var(--radius-sm);
+    background: var(--danger-soft); color: var(--danger-soft-text); font-size: 0.88rem; text-align: left;
+  }
+  #conversation {
+    margin-top: 1.5rem; text-align: left; max-height: 22rem; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 0.6rem;
+  }
+  #conversation:empty::before {
+    content: "Hold the button and ask your question — what you say and what Fatih replies will appear here.";
+    color: var(--text-faint); font-size: 0.85rem;
+  }
+  .turn { padding: 0.6rem 0.9rem; border-radius: var(--radius-sm); font-size: 0.9rem; line-height: 1.4; }
+  .turn.you { background: var(--surface-2); border: 1px solid var(--border); }
+  .turn.fatih { background: var(--accent-soft); }
+  .turn .who { font-weight: 700; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.7; display: block; margin-bottom: 0.2rem; }
+</style>
+</head>
+<body>
+<nav class="topnav">
+  <a class="brand" href="/">Home</a>
+  <div class="links">
+    <a href="/chat">Chat</a>
+    <a href="/voice">Voice</a>
+    <a href="/ptt" class="current">Phone Mic</a>
+    <a href="/handsfree">Hands-free</a>
+    <a href="/knowledge">Knowledge</a>
+    <a href="/config">Config</a>
+  </div>
+</nav>
+<div class="page narrow center">
+  <div class="hero">
+    <div id="state"><span class="dot"></span><span id="state-text">idle</span></div>
+    <div class="talk-wrap">
+      <button id="talk-btn">Hold to Talk</button>
+    </div>
+    <p class="subtext">
+      Use this phone as a portable mic for Fatih — the reply still speaks out of the robot's
+      own speaker, not this phone. Press and hold the button while you speak, release when
+      you're done — no wake word needed. Requires mic permission and the same Wi-Fi network
+      as the robot.
+    </p>
+  </div>
+  <div id="error-banner"></div>
+  <div id="conversation"></div>
+</div>
+<script src="/ptt.js"></script>
+</body>
+</html>
