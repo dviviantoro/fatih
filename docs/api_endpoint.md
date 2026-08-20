@@ -35,7 +35,7 @@ use utoipa_swagger_ui::SwaggerUi;
     components(schemas(
         Document, DocumentStatus, ChatMessage, AppConfig, Voice
     )),
-    tags((name = "fatih", description = "Fatih voice assistant API"))
+    tags((name = "robot", description = "Robot voice assistant API"))
 )]
 struct ApiDoc;
 

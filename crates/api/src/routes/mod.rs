@@ -3,4 +3,8 @@ pub mod config;
 pub mod conversations;
 pub mod documents;
 pub mod health;
+pub mod mcu;
+pub mod openrouter;
+pub mod system;
 pub mod voices;
+pub mod wakeword;

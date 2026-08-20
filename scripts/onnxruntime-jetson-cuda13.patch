@@ -1,0 +1,81 @@
+diff --git a/cmake/CMakeLists.txt b/cmake/CMakeLists.txt
+index c1a0581..3d9b35d 100644
+--- a/cmake/CMakeLists.txt
++++ b/cmake/CMakeLists.txt
+@@ -754,9 +754,15 @@ if (onnxruntime_USE_CUDA)
+   message( STATUS "CMAKE_CUDA_COMPILER_VERSION: ${CMAKE_CUDA_COMPILER_VERSION}")
+ 
+   if (onnxruntime_DISABLE_CONTRIB_OPS)
+-    set(onnxruntime_USE_FLASH_ATTENTION OFF)
+-    set(onnxruntime_USE_LEAN_ATTENTION OFF)
+-    set(onnxruntime_USE_MEMORY_EFFICIENT_ATTENTION OFF)
++    # NOTE(fatih): upstream unconditionally force-disabled these here, but
++    # onnxruntime_providers_cuda.cmake's own DISABLE_CONTRIB_OPS branch
++    # deliberately re-includes contrib_ops/cuda/bert/* (flash attention,
++    # memory efficient attention, unfused attention) specifically so the
++    # core ONNX Attention kernel (core/providers/cuda/llm/attention.cc)
++    # can compile/link -- but that kernel's code is guarded by these same
++    # macros, so force-disabling them here breaks the exact thing the other
++    # file's DISABLE_CONTRIB_OPS branch exists to support. Leaving them at
++    # their normal onnxruntime_USE_CUDA-derived defaults (ON) instead.
+     set(onnxruntime_USE_FPA_INTB_GEMM OFF)
+   endif()
+ 
+diff --git a/onnxruntime/core/providers/cpu/fp16/fp16_conv.cc b/onnxruntime/core/providers/cpu/fp16/fp16_conv.cc
+index 08dbc46..9cb471b 100644
+--- a/onnxruntime/core/providers/cpu/fp16/fp16_conv.cc
++++ b/onnxruntime/core/providers/cpu/fp16/fp16_conv.cc
+@@ -16,6 +16,53 @@
+ 
+ #include "contrib_ops/cpu/fused_activation.h"
+ 
++#ifdef DISABLE_CONTRIB_OPS
++// contrib_ops/cpu/fused_activation.cc (the normal home of this symbol) isn't
++// compiled when contrib ops are disabled, but this file is a core (non-contrib)
++// kernel that still needs it — mirror that implementation here rather than
++// pulling in the whole contrib_ops tree for one utility function.
++namespace onnxruntime {
++common::Status GetFusedActivationAttr(const OpKernelInfo& info, MLAS_ACTIVATION& activation) {
++  activation.ActivationKind = MlasIdentityActivation;
++  std::string activation_type;
++  if (info.GetAttr<std::string>("activation", &activation_type).IsOK()) {
++    if (activation_type == "Relu") {
++      activation.ActivationKind = MlasReluActivation;
++    } else if (activation_type == "Tanh") {
++      activation.ActivationKind = MlasTanhActivation;
++    } else if (activation_type == "Sigmoid") {
++      activation.ActivationKind = MlasLogisticActivation;
++    } else {
++      size_t activation_params_count;
++      if (activation_type == "LeakyRelu") {
++        activation.ActivationKind = MlasLeakyReluActivation;
++        activation_params_count = 1;
++      } else if (activation_type == "Clip") {
++        activation.ActivationKind = MlasClipActivation;
++        activation_params_count = 2;
++      } else if (activation_type == "HardSigmoid") {
++        activation.ActivationKind = MlasHardSigmoidActivation;
++        activation_params_count = 2;
++      } else {
++        return Status(common::ONNXRUNTIME, common::INVALID_ARGUMENT, "unimplemented activation: " + activation_type);
++      }
++      std::vector<float> activation_params;
++      common::Status status = info.GetAttrs<float>("activation_params", activation_params);
++      if (!status.IsOK()) {
++        return status;
++      } else if (activation_params_count != activation_params.size()) {
++        return Status(common::ONNXRUNTIME, common::INVALID_ARGUMENT, "activation_params count mismatch");
++      }
++      for (size_t i = 0; i < activation_params_count; i++) {
++        activation.Parameters.Values[i] = activation_params[i];
++      }
++    }
++  }
++  return Status::OK();
++}
++}  // namespace onnxruntime
++#endif
++
+ namespace onnxruntime {
+ 
+ using ConvPadVector = ConvAttributes::ConvPadVector;

@@ -1,0 +1,18 @@
+[package]
+name = "mcu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Async serial over USB/UART. `tokio-serial` wraps `serialport` with tokio's
+# AsyncRead/AsyncWrite so the link shares the runtime rather than needing a
+# blocking thread of its own.
+tokio-serial = "5"
+
+[dev-dependencies]
+tokio.workspace = true

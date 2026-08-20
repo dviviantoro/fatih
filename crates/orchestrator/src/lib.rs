@@ -11,8 +11,10 @@
 //! browser page is a second client onto the same backend, not a separate
 //! reimplementation.
 
+pub mod mcu_intent;
 mod wake_phrase;
 
+pub use mcu_intent::{extract as extract_motion_intent, MotionIntent, MOTION_PROMPT};
 pub use wake_phrase::{match_wake_phrase, WakeMatch};
 
 use std::collections::HashMap;
@@ -22,10 +24,80 @@ use std::time::Duration;
 
 use audio::{MicStream, PlaybackQueue};
 use db::{Db, MessageRole};
-use llm::{ChatMessage, GenerationConfig, LlmEngine};
-use tts::{SentenceChunker, SharedTtsEngine, Style};
+use llm::{Backend, ChatEngine, ChatMessage, GenerationConfig};
+use tts::{SentenceChunker, SpeechEngine, Style};
 use vad::{f32_to_i16_frame, SegmentEvent, UtteranceSegmenter, VadMode};
 use wakeword::{normalize_to_pcm16, WakeDebouncer, WakewordEngine};
+
+/// Whether a spoken reply finished or was cut short by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakOutcome {
+    /// The whole reply was generated and played.
+    Completed,
+    /// The wake word was heard during playback: audio was flushed and the
+    /// remaining generation dropped.
+    Interrupted,
+}
+
+/// Watches live mic frames for the wake word while the robot is speaking, so
+/// it can be cut off mid-sentence.
+///
+/// Wake-word gated rather than VAD gated on purpose — see `speak_response`'s
+/// "Barge-in" section for why an energy trigger is unusable without echo
+/// cancellation on this board.
+pub struct WakeInterrupt<'a, S: FrameSource> {
+    mic: &'a mut S,
+    engine: &'a mut WakewordEngine,
+    debouncer: WakeDebouncer,
+    /// Set once detection fires. `select!` collapses "stream ended" and
+    /// "interrupted" into the same branch result, so the caller needs this to
+    /// tell them apart.
+    fired: bool,
+}
+
+impl<'a, S: FrameSource> WakeInterrupt<'a, S> {
+    pub fn new(
+        mic: &'a mut S,
+        engine: &'a mut WakewordEngine,
+        threshold: f32,
+        debounce_frames: u32,
+    ) -> Result<Self, OrchestratorError> {
+        // Same rationale as `wait_for_wake`: without a reset the score cached
+        // from the wake that *started* this turn is still at/above threshold
+        // and would instantly "interrupt" the reply it just triggered.
+        engine.reset()?;
+        Ok(Self {
+            mic,
+            engine,
+            debouncer: WakeDebouncer::new(threshold, debounce_frames),
+            fired: false,
+        })
+    }
+
+    /// Whether the wake word was heard during this reply.
+    pub fn fired(&self) -> bool {
+        self.fired
+    }
+
+    /// Resolves only when the wake word is heard. Intended for `select!`, so
+    /// it stays pending for the whole reply if the user never interrupts.
+    async fn wait(&mut self) -> Result<(), OrchestratorError> {
+        loop {
+            let frame = self
+                .mic
+                .recv()
+                .await
+                .ok_or(OrchestratorError::MicStreamClosed)?;
+            let pcm16 = normalize_to_pcm16(&frame);
+            let score = self.engine.process(&pcm16)?;
+            if self.debouncer.push(score) {
+                tracing::info!(score, "wake word during playback — interrupting");
+                self.fired = true;
+                return Ok(());
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -127,6 +199,9 @@ pub trait PlaybackSink: Send + Sync {
     fn is_drained(&self) -> bool {
         true
     }
+    /// Immediately stops playback and drops everything queued (barge-in).
+    /// Default no-op so sinks with nothing to flush stay trivial.
+    fn interrupt(&self) {}
 }
 
 impl PlaybackSink for PlaybackQueue {
@@ -138,6 +213,11 @@ impl PlaybackSink for PlaybackQueue {
     }
     fn is_drained(&self) -> bool {
         PlaybackQueue::is_drained(self)
+    }
+    fn interrupt(&self) {
+        if let Err(e) = PlaybackQueue::interrupt(self) {
+            tracing::warn!(error = %e, "failed to flush playback on barge-in");
+        }
     }
 }
 
@@ -158,6 +238,11 @@ impl PlaybackSink for std::sync::Arc<PlaybackQueue> {
     fn is_drained(&self) -> bool {
         PlaybackQueue::is_drained(self)
     }
+    fn interrupt(&self) {
+        if let Err(e) = PlaybackQueue::interrupt(self) {
+            tracing::warn!(error = %e, "failed to flush playback on barge-in");
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -169,13 +254,16 @@ pub struct WakewordPaths {
 
 pub struct OrchestratorDeps {
     pub db: Db,
-    pub llm: Arc<LlmEngine>,
-    pub asr: Arc<asr::AsrEngine>,
-    pub tts: Arc<SharedTtsEngine>,
+    pub llm: Arc<ChatEngine>,
+    pub asr: Arc<asr::TranscriptionEngine>,
+    pub tts: Arc<SpeechEngine>,
     pub voice_styles: Arc<HashMap<String, Arc<Style>>>,
     pub embedder: Arc<rag::SharedEmbeddingEngine>,
     pub rag_index: Arc<tokio::sync::RwLock<rag::RetrievalIndex>>,
     pub wakeword_paths: WakewordPaths,
+    /// Optional microcontroller link. `None` when `/config`'s MCU mode is
+    /// off, which is the default — everything below simply skips motion.
+    pub mcu: Option<mcu::McuLink>,
     /// Number of consecutive above-threshold wakeword chunks required before
     /// firing a wake event (architecture.md §4: "require threshold for 2
     /// consecutive frames").
@@ -190,7 +278,7 @@ pub struct OrchestratorDeps {
     pub transcript_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     /// Raw LLM token pieces as they're generated, streamed alongside TTS
     /// synthesis — lets the browser `/voice` session show a live text
-    /// transcript of what Fatih is saying, not just play the audio. `None`
+    /// transcript of what the robot is saying, not just play the audio. `None`
     /// for the physical hands-free loop, which has nowhere to display it.
     pub response_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
@@ -245,7 +333,7 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
     // phrase, so a change to either via /config still takes effect).
     // Re-synthesizing the ack phrase on every single wake added most of a
     // second of dead air before the robot answered.
-    let mut ack_cache: Option<(String, String, Vec<f32>)> = None;
+    let mut ack_cache: Option<AckCache> = None;
     // How many times in a row `Transcribing` has come back with nothing but
     // a noise/hallucination tag ("[BLANK_AUDIO]", "[CLICK]", ...) for the
     // *current* wake. VAD segments plenty of non-speech (a click, a breath,
@@ -260,6 +348,16 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
             State::IdleListening => {
                 let config = deps.db.get_config().await?;
                 playback.set_volume(config.speaker_volume as f32);
+                if config.robot_mode == "natural" {
+                    // No wake gate: the next thing VAD segments *is* the
+                    // question. Skips Ack too — there's nothing to
+                    // acknowledge when the user never had to summon it.
+                    tracing::debug!("natural mode: listening for speech without a wake word");
+                    pending_question = None;
+                    noise_retries = 0;
+                    state = State::Listening;
+                    continue;
+                }
                 match wait_for_wake(
                     &mut mic,
                     &mut wakeword_engine,
@@ -267,6 +365,8 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                     deps.wake_debounce_frames,
                     parse_vad_mode(&config.vad_mode),
                     &config.vocabulary_hints,
+                    &config.wake_phrase,
+                    &stt_backend_from(&config),
                     &deps,
                 )
                 .await?
@@ -345,7 +445,11 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                 mic.set_muted(true);
                 let transcription = deps
                     .asr
-                    .transcribe(samples_f32, &config.vocabulary_hints)
+                    .transcribe(
+                        &stt_backend_from(&config),
+                        samples_f32,
+                        &config.vocabulary_hints,
+                    )
                     .await?;
                 mic.set_muted(false);
                 match transcription.filtered {
@@ -421,6 +525,10 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                     max_tokens: VOICE_MAX_TOKENS,
                     ..GenerationConfig::default()
                 };
+                // Read here rather than reusing the `IdleListening` config:
+                // that one is several awaits old by now, and this is cheap.
+                let motion_enabled =
+                    deps.mcu.is_some() && deps.db.get_config().await?.mcu_motion_from_llm;
                 let chat_messages = build_chat_messages(
                     &deps.db,
                     &deps.llm,
@@ -428,6 +536,7 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                     &user_text,
                     &rag_context,
                     gen_config.max_tokens,
+                    motion_enabled,
                 )
                 .await?;
                 tracing::info!("thinking... (generating response)");
@@ -441,35 +550,67 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                     )
                     .await?;
 
-                let rx = deps.llm.generate_chat_stream(&chat_messages, gen_config)?;
+                let backend = backend_for(&deps.db).await?;
+                let rx = deps
+                    .llm
+                    .generate_chat_stream(&backend, &chat_messages, gen_config)?;
 
                 let config = deps.db.get_config().await?;
                 let style = deps.voice_styles.get(&config.tts_voice).cloned();
 
                 // Muted for the whole thinking+speaking phase, not just
                 // while audio is actually playing — there's no AEC on this
-                // board, so an open mic here picks up Fatih's own voice
+                // board, so an open mic here picks up the robot's own voice
                 // (and its room echo/tail) as if it were the user, which is
                 // exactly what was producing nonsense-language transcripts.
                 // Unmuted unconditionally before the `?`, so an error mid
                 // speech (e.g. a TTS failure) can never leave the mic
                 // permanently deaf.
                 mic.set_muted(true);
+                // Barge-in needs the mic live during playback, so it is only
+                // muted when the feature is off. Muting is what makes the
+                // no-AEC case safe; see `speak_response`'s Barge-in section.
+                let barge_in = config.barge_in_enabled;
+                let mut interrupt = if barge_in {
+                    mic.set_muted(false);
+                    Some(WakeInterrupt::new(
+                        &mut mic,
+                        &mut wakeword_engine,
+                        config.wake_threshold as f32,
+                        deps.wake_debounce_frames,
+                    )?)
+                } else {
+                    None
+                };
                 let outcome = speak_response(
                     &playback,
                     &deps.tts,
+                    &tts_backend_from(&config),
                     style.as_ref(),
+                    tts_lang_code(&config.default_language),
                     rx,
                     &deps.db,
                     &conv_id,
                     &rag_context.sources,
                     &deps,
+                    interrupt.as_mut(),
+                    motion_enabled,
                 )
                 .await;
+                // `interrupt` borrowed `mic`; NLL ends that borrow at its last
+                // use above, so the mic is free to re-mute here.
                 mic.set_muted(false);
-                outcome?;
 
-                State::IdleListening
+                match outcome? {
+                    // Cut off mid-reply: go straight back to listening for the
+                    // follow-up rather than making the user wake it again.
+                    SpeakOutcome::Interrupted => {
+                        noise_retries = 0;
+                        pending_question = None;
+                        State::Listening
+                    }
+                    SpeakOutcome::Completed => State::IdleListening,
+                }
             }
             State::Speaking => unreachable!("Speaking is handled inline within Generating"),
         };
@@ -510,7 +651,11 @@ pub async fn handle_ptt_turn<P: PlaybackSink>(
     let samples_f32 = i16_to_f32_normalized(&pcm16);
     let transcription = deps
         .asr
-        .transcribe(samples_f32, &config.vocabulary_hints)
+        .transcribe(
+            &stt_backend_from(&config),
+            samples_f32,
+            &config.vocabulary_hints,
+        )
         .await?;
 
     let Some(user_text) = transcription.filtered.filter(|t| !t.trim().is_empty()) else {
@@ -560,6 +705,7 @@ pub async fn handle_ptt_turn<P: PlaybackSink>(
         &user_text,
         &rag_context,
         gen_config.max_tokens,
+        deps.mcu.is_some() && config.mcu_motion_from_llm,
     )
     .await?;
     deps.db
@@ -572,17 +718,26 @@ pub async fn handle_ptt_turn<P: PlaybackSink>(
         )
         .await?;
 
-    let rx = deps.llm.generate_chat_stream(&chat_messages, gen_config)?;
+    let backend = backend_from(&config);
+    let rx = deps
+        .llm
+        .generate_chat_stream(&backend, &chat_messages, gen_config)?;
     let style = deps.voice_styles.get(&config.tts_voice).cloned();
     speak_response(
         playback,
         &deps.tts,
+        &tts_backend_from(&config),
         style.as_ref(),
+        tts_lang_code(&config.default_language),
         rx,
         &deps.db,
         &conv_id,
         &rag_context.sources,
         deps,
+        // Push-to-talk has no continuous mic stream on the server side — the
+        // phone releases the button instead, which is its own interrupt.
+        None::<&mut WakeInterrupt<'_, audio::MicStream>>,
+        deps.mcu.is_some() && config.mcu_motion_from_llm,
     )
     .await?;
 
@@ -631,15 +786,23 @@ fn parse_vad_mode(s: &str) -> VadMode {
 /// Two detectors run over the same frames:
 ///
 /// 1. The ONNX wake-word head — instant, but trained only on synthesized
-///    speech, so it misses plenty of real voices and pronunciations.
-/// 2. VAD segmentation + ASR + fuzzy phrase match — costs a transcription
-///    per utterance, but recognizes "fatih", "hello fatih", "fatik",
-///    "fateh" and friends regardless of whose voice it is.
+///    speech, so it misses plenty of real voices and pronunciations. Its
+///    target phrase is fixed by the model's trained weights (default
+///    deployment: "fatih") and does not follow `wake_phrase` below — only
+///    an offline retrain changes it (CLAUDE.md).
+/// 2. VAD segmentation + ASR + fuzzy phrase match against `wake_phrase`
+///    (`AppConfig.wake_phrase`, `/config`'s "Wake word" field) — costs a
+///    transcription per utterance, but recognizes "fatih", "hello fatih",
+///    "fatik", "fateh" and friends (or the same fuzziness for whatever
+///    phrase is configured) regardless of whose voice it is.
 ///
 /// Path 2 exists because path 1 alone left the robot simply not responding
 /// for users whose pronunciation the synthetic training set never covered —
 /// no error, no feedback, just silence. Path 1 is kept because when it does
-/// fire it is far faster and cheaper than transcribing.
+/// fire it is far faster and cheaper than transcribing. Because both run in
+/// parallel and either firing wakes the robot, setting `wake_phrase` to
+/// something other than the model's trained phrase *adds* a spoken alias
+/// via the slower path rather than replacing the fast path's phrase.
 async fn wait_for_wake<S: FrameSource>(
     mic: &mut S,
     engine: &mut WakewordEngine,
@@ -647,6 +810,8 @@ async fn wait_for_wake<S: FrameSource>(
     debounce_frames: u32,
     vad_mode: VadMode,
     vocabulary_hints: &str,
+    wake_phrase: &str,
+    stt_backend: &asr::Backend,
     deps: &OrchestratorDeps,
 ) -> Result<WakeSignal, OrchestratorError> {
     // Every call here starts a fresh listening session after a gap where
@@ -701,7 +866,7 @@ async fn wait_for_wake<S: FrameSource>(
 
         let transcription = match deps
             .asr
-            .transcribe(i16_to_f32_normalized(&buf), vocabulary_hints)
+            .transcribe(stt_backend, i16_to_f32_normalized(&buf), vocabulary_hints)
             .await
         {
             Ok(t) => t,
@@ -717,7 +882,7 @@ async fn wait_for_wake<S: FrameSource>(
         };
         tracing::debug!(heard = %text, secs, "idle utterance (checking for wake phrase)");
 
-        if let Some(m) = crate::wake_phrase::match_wake_phrase(&text) {
+        if let Some(m) = crate::wake_phrase::match_wake_phrase(&text, wake_phrase) {
             tracing::info!(heard = %text, "wake phrase detected (speech)");
             return Ok(WakeSignal::SpokenPhrase {
                 remainder: m.remainder,
@@ -740,17 +905,24 @@ const TTS_STEPS: usize = 8;
 /// predicted, sped-up duration, so shorter audio is also less compute).
 const TTS_SPEED: f32 = 1.15;
 
-/// Language passed to TTS for spoken responses. `text::preprocess_text`
-/// (see the `tts` crate) applies per-language phonemization/number-reading
-/// rules, so forcing the wrong one for a whole chunk mispronounces it
-/// wholesale — not a subtle effect. This was previously hardcoded to `"en"`
-/// while `play_ack`'s ack phrase used `"id"`, so every spoken *answer* was
-/// phonemized as English even though `AppConfig.system_prompt` defaults the
-/// LLM to replying in Bahasa Indonesia — heard as garbled/mixed-sounding
-/// speech. `AppConfig.system_prompt` still tells the LLM to match whatever
-/// language the user spoke, but the *TTS* pronunciation language is fixed
-/// here to the project's default rather than detected per response.
-const RESPONSE_TTS_LANG: &str = "id";
+/// Maps `AppConfig.default_language` ("indonesian"/"english"/"arabic", see
+/// `db::DEFAULT_LANGUAGES`) to the short code `tts::text::preprocess_text`
+/// expects (see `tts::AVAILABLE_LANGS`) for spoken responses and the wake
+/// acknowledgement phrase. `text::preprocess_text` applies per-language
+/// phonemization/number-reading rules, so passing the wrong one for a whole
+/// chunk mispronounces it wholesale — not a subtle effect. This used to be
+/// a hardcoded constant (`"id"`, previously `"en"` — see git history for
+/// the mismatched-pronunciation bug that caused that first fix); it's now
+/// derived from `/config`'s language selector on every turn instead, so
+/// changing the default there actually changes what gets spoken. Falls
+/// back to `"id"` for an unrecognized value, matching the old default.
+fn tts_lang_code(default_language: &str) -> &'static str {
+    match default_language {
+        "english" => "en",
+        "arabic" => "ar",
+        _ => "id",
+    }
+}
 
 /// How often to poll [`PlaybackSink::is_drained`] while waiting for audio
 /// to finish. Cheap (one lock check), so this can be short without costing
@@ -789,7 +961,7 @@ async fn wait_for_drain<P: PlaybackSink>(playback: &P, min_duration: Duration) {
 /// returned immediately — leaving the state machine free to start listening
 /// again (`Listening`, or the next `wait_for_wake`) while that audio was
 /// still audibly playing. With no acoustic echo cancellation on this board,
-/// the mic then captured the tail of Fatih's *own* voice as if it were the
+/// the mic then captured the tail of the robot's *own* voice as if it were the
 /// user, which is exactly what produced garbled, wrong-language transcripts
 /// right after a wake or a timeout. Waiting for real completion here — not
 /// just muting, and not just sleeping for the nominal audio duration, which
@@ -812,41 +984,59 @@ async fn play_and_wait<S: FrameSource, P: PlaybackSink>(
 /// Plays the wake acknowledgement, synthesizing it at most once per
 /// voice+phrase combination.
 ///
-/// `ack_cache` holds `(voice_id, phrase, samples)`. It's keyed by both so a
-/// voice *or* an ack phrase changed via `/config` still takes effect on the
-/// next wake (architecture.md §8's hot-reload requirement) without paying
-/// for TTS on every single wake — that synthesis sat directly between the
-/// user finishing the wake word and hearing any response, so caching it is
-/// the single biggest latency win in the loop.
+/// `ack_cache` holds [`AckCache`]. It's keyed by
+/// all three so a voice, an ack phrase, *or* the default language changed
+/// via `/config` still takes effect on the next wake (architecture.md §8's
+/// hot-reload requirement) without paying for TTS on every single wake —
+/// that synthesis sat directly between the user finishing the wake word and
+/// hearing any response, so caching it is the single biggest latency win in
+/// the loop.
 async fn play_ack<S: FrameSource, P: PlaybackSink>(
     deps: &OrchestratorDeps,
     mic: &S,
     playback: &P,
-    ack_cache: &mut Option<(String, String, Vec<f32>)>,
+    ack_cache: &mut Option<AckCache>,
 ) -> Result<(), OrchestratorError> {
     let config = deps.db.get_config().await?;
+    let lang = tts_lang_code(&config.default_language);
 
-    let samples = match ack_cache.as_ref() {
-        Some((cached_voice, cached_phrase, samples))
-            if cached_voice == &config.tts_voice && cached_phrase == &config.ack_phrase =>
+    let (samples, sample_rate) = match ack_cache.as_ref() {
+        Some(cached)
+            if cached.voice == config.tts_voice
+                && cached.phrase == config.ack_phrase
+                && cached.lang == lang =>
         {
-            samples.clone()
+            (cached.samples.clone(), cached.sample_rate)
         }
         _ => {
             let Some(style) = deps.voice_styles.get(&config.tts_voice).cloned() else {
                 tracing::warn!(voice = %config.tts_voice, "configured voice has no loaded style; skipping ack");
                 return Ok(());
             };
-            let samples = deps
+            let out = deps
                 .tts
-                .synthesize(config.ack_phrase.clone(), "id".to_string(), style, TTS_STEPS, TTS_SPEED)
+                .synthesize(
+                    &tts_backend_from(&config),
+                    config.ack_phrase.clone(),
+                    lang.to_string(),
+                    style,
+                    TTS_STEPS,
+                    TTS_SPEED,
+                )
                 .await?;
-            *ack_cache = Some((config.tts_voice.clone(), config.ack_phrase.clone(), samples.clone()));
-            samples
+            let (samples, sample_rate) = (out.samples, out.sample_rate);
+            *ack_cache = Some(AckCache {
+                voice: config.tts_voice.clone(),
+                phrase: config.ack_phrase.clone(),
+                lang: lang.to_string(),
+                samples: samples.clone(),
+                sample_rate,
+            });
+            (samples, sample_rate)
         }
     };
 
-    play_and_wait(mic, playback, samples, deps.tts.sample_rate as u32).await
+    play_and_wait(mic, playback, samples, sample_rate).await
 }
 
 /// A short two-tone chime (not synthesized speech) played when a wake was
@@ -930,71 +1120,169 @@ async fn listen_for_utterance<S: FrameSource>(
 /// sentences to TTS as they're ready, and streams the resulting audio to the
 /// playback sink.
 ///
-/// No barge-in: the caller (`run_with`'s `Generating` arm) mutes the mic for
-/// this whole call and there's no AEC on this board, so an interrupt watch
-/// here could only ever react to Fatih's own voice, not the user's. Barge-in
-/// was tried and removed — see git history if echo cancellation ever makes
-/// it safe to bring back.
-async fn speak_response<P: PlaybackSink>(
+/// ## Barge-in
+///
+/// When `interrupt` is `Some`, saying the wake word during playback cuts the
+/// reply off: playback is flushed, the generation stream is dropped, and the
+/// caller returns to listening.
+///
+/// It is **wake-word gated, not VAD gated**, and that is a hardware
+/// constraint rather than a preference: this board has no acoustic echo
+/// cancellation, so with the mic live during playback an energy/VAD trigger
+/// fires on the robot's own voice. The trained ONNX head does not, because
+/// the robot never utters its own wake word. An earlier any-speech barge-in
+/// was removed for exactly this reason — see git history.
+async fn speak_response<P: PlaybackSink, S: FrameSource>(
     playback: &P,
-    tts: &Arc<SharedTtsEngine>,
+    tts: &Arc<SpeechEngine>,
+    tts_backend: &tts::Backend,
     style: Option<&Arc<Style>>,
+    response_lang: &str,
     mut llm_rx: tokio::sync::mpsc::Receiver<Result<String, llm::LlmError>>,
     db: &Db,
     conversation_id: &str,
     rag_sources: &[rag::RagSource],
     deps: &OrchestratorDeps,
-) -> Result<(), OrchestratorError> {
+    mut interrupt: Option<&mut WakeInterrupt<'_, S>>,
+    motion_enabled: bool,
+) -> Result<SpeakOutcome, OrchestratorError> {
     let mut chunker = SentenceChunker::new();
     let mut full_text = String::new();
+    // Only engaged when the assistant is allowed to emit motion; otherwise
+    // every piece passes through untouched, exactly as before.
+    let mut block_filter = motion_enabled.then(mcu_intent::BlockFilter::new);
     // Nominal (not measured) total duration of everything enqueued so far —
     // the floor `wait_for_drain` waits out before it starts polling for
     // real completion; see its doc comment.
     let mut total_audio_secs = 0.0f64;
     let mut spoke = false;
 
-    while let Some(piece) = llm_rx.recv().await {
+    'generate: while let Some(piece) = match interrupt.as_mut() {
+        // Race the next token against the wake word. `wait` only resolves on
+        // a detection, so an uninterrupted reply behaves exactly as before.
+        Some(watch) => tokio::select! {
+            biased;
+            res = watch.wait() => {
+                res?;
+                None
+            }
+            piece = llm_rx.recv() => piece,
+        },
+        None => llm_rx.recv().await,
+    } {
         match piece {
             Ok(text) => {
                 full_text.push_str(&text);
-                if let Some(tx) = &deps.response_tx {
-                    let _ = tx.send(text.clone());
+                // The command block must never reach TTS or the live
+                // transcript feed — it would be read aloud / shown as text.
+                let speakable = match block_filter.as_mut() {
+                    Some(f) => f.push(&text),
+                    None => text.clone(),
+                };
+                if speakable.is_empty() {
+                    continue;
                 }
-                for chunk_text in chunker.push(&text) {
+                if let Some(tx) = &deps.response_tx {
+                    let _ = tx.send(speakable.clone());
+                }
+                for chunk_text in chunker.push(&speakable) {
                     if let Some(style) = style {
                         if !spoke {
                             tracing::info!("generating voice... (speaking response)");
                         }
-                        let samples = tts.synthesize(chunk_text, RESPONSE_TTS_LANG.to_string(), Arc::clone(style), TTS_STEPS, TTS_SPEED).await?;
-                        total_audio_secs += samples.len() as f64 / tts.sample_rate as f64;
+                        let out = tts
+                            .synthesize(
+                                tts_backend,
+                                chunk_text,
+                                response_lang.to_string(),
+                                Arc::clone(style),
+                                TTS_STEPS,
+                                TTS_SPEED,
+                            )
+                            .await?;
+                        let (samples, sample_rate) = (out.samples, out.sample_rate);
+                        total_audio_secs += samples.len() as f64 / sample_rate as f64;
                         if !spoke {
                             spoke = true;
                             emit_state(deps, State::Speaking);
                         }
-                        playback.enqueue(samples, tts.sample_rate as u32)?;
+                        playback.enqueue(samples, sample_rate)?;
                     }
                 }
             }
             Err(e) => {
                 tracing::error!(error = %e, "generation error");
-                break;
+                break 'generate;
             }
         }
+    }
+
+    // `select!` above yields `None` both for "stream finished" and "wake word
+    // heard"; distinguish them by asking the watcher whether it fired.
+    if interrupt.as_ref().is_some_and(|w| w.fired()) {
+        return finish_interrupted(playback, db, conversation_id, &full_text, rag_sources, deps)
+            .await;
     }
     tracing::info!(chars = full_text.len(), "response generated");
 
-    if let Some(remaining) = chunker.flush() {
-        if let Some(style) = style {
-            let samples = tts.synthesize(remaining, RESPONSE_TTS_LANG.to_string(), Arc::clone(style), TTS_STEPS, TTS_SPEED).await?;
-            total_audio_secs += samples.len() as f64 / tts.sample_rate as f64;
-            if !spoke {
-                emit_state(deps, State::Speaking);
+    // A withheld partial tag that never became one is ordinary text.
+    if let Some(tail) = block_filter.as_mut().map(|f| f.flush()) {
+        if !tail.is_empty() {
+            for chunk_text in chunker.push(&tail) {
+                if let Some(style) = style {
+                    let out = tts
+                        .synthesize(
+                            tts_backend,
+                            chunk_text,
+                            response_lang.to_string(),
+                            Arc::clone(style),
+                            TTS_STEPS,
+                            TTS_SPEED,
+                        )
+                        .await?;
+                    total_audio_secs += out.samples.len() as f64 / out.sample_rate as f64;
+                    playback.enqueue(out.samples, out.sample_rate)?;
+                }
             }
-            playback.enqueue(samples, tts.sample_rate as u32)?;
         }
     }
 
-    persist_assistant_message(db, conversation_id, &full_text, rag_sources).await?;
+    // Motion is dispatched once the reply is complete: the block is emitted
+    // last, so this is the earliest point it can be parsed in full.
+    if let Some(link) = deps.mcu.as_ref() {
+        let intent = mcu_intent::extract(&full_text);
+        dispatch_motion(link, &intent.commands);
+    }
+
+    if let Some(remaining) = chunker.flush() {
+        if let Some(style) = style {
+            let out = tts
+                .synthesize(
+                    tts_backend,
+                    remaining,
+                    response_lang.to_string(),
+                    Arc::clone(style),
+                    TTS_STEPS,
+                    TTS_SPEED,
+                )
+                .await?;
+            let (samples, sample_rate) = (out.samples, out.sample_rate);
+            total_audio_secs += samples.len() as f64 / sample_rate as f64;
+            if !spoke {
+                emit_state(deps, State::Speaking);
+            }
+            playback.enqueue(samples, sample_rate)?;
+        }
+    }
+
+    // Persist what was *said*, not the raw reply — a stored transcript full
+    // of JSON would poison the conversation history fed back next turn.
+    let persisted = if deps.mcu.is_some() {
+        mcu_intent::extract(&full_text).spoken_text
+    } else {
+        full_text.clone()
+    };
+    persist_assistant_message(db, conversation_id, &persisted, rag_sources).await?;
     tracing::info!("finishing playback...");
 
     // Wait for the queued audio to actually finish playing. Previously this
@@ -1005,9 +1293,64 @@ async fn speak_response<P: PlaybackSink>(
     // still physically coming out of the speaker. `wait_for_drain` waits
     // out the nominal duration as a floor, then polls the sink's real
     // drained-buffer signal, so it can't finish early.
-    wait_for_drain(playback, Duration::from_secs_f64(total_audio_secs)).await;
-    tracing::info!("finished speaking, listening for wake word again");
-    Ok(())
+    // Barge-in stays live through playback too — most of the audio is still
+    // queued at this point, so this is where an interruption usually lands.
+    let drained = match interrupt.as_mut() {
+        Some(watch) => {
+            tokio::select! {
+                biased;
+                res = watch.wait() => { res?; false }
+                () = wait_for_drain(playback, Duration::from_secs_f64(total_audio_secs)) => true,
+            }
+        }
+        None => {
+            wait_for_drain(playback, Duration::from_secs_f64(total_audio_secs)).await;
+            true
+        }
+    };
+    if !drained {
+        playback.interrupt();
+        tracing::info!("playback interrupted by wake word");
+        return Ok(SpeakOutcome::Interrupted);
+    }
+    tracing::info!("finished speaking, listening again");
+    Ok(SpeakOutcome::Completed)
+}
+
+/// Sends any motion the assistant asked for.
+///
+/// Best-effort and non-blocking: `McuLink::send` queues and returns, so a
+/// wedged controller can never delay speech. Emotions are sent first so the
+/// face changes as the reply begins rather than after the movement finishes.
+pub fn dispatch_motion(link: &mcu::McuLink, commands: &[mcu::Command]) {
+    if commands.is_empty() {
+        return;
+    }
+    let (expressions, motions): (Vec<_>, Vec<_>) =
+        commands.iter().partition(|c| !c.is_motion());
+    for c in expressions.into_iter().chain(motions) {
+        tracing::info!(command = ?c, "sending robot command");
+        link.send(c.clone());
+    }
+}
+
+/// Common path when the user cuts the robot off: flush queued audio, keep
+/// whatever was already said in the transcript, and report back.
+///
+/// The partial reply is still persisted — it was spoken aloud, so a
+/// conversation history that omits it would misrepresent what happened.
+async fn finish_interrupted<P: PlaybackSink>(
+    playback: &P,
+    db: &Db,
+    conversation_id: &str,
+    full_text: &str,
+    rag_sources: &[rag::RagSource],
+    _deps: &OrchestratorDeps,
+) -> Result<SpeakOutcome, OrchestratorError> {
+    playback.interrupt();
+    persist_assistant_message(db, conversation_id, full_text, rag_sources).await?;
+    tracing::info!(chars = full_text.len(), "reply interrupted by the user");
+    Ok(SpeakOutcome::Interrupted)
 }
 
 async fn persist_assistant_message(
@@ -1035,9 +1378,66 @@ async fn persist_assistant_message(
     Ok(())
 }
 
-/// Creates the session's conversation on first use, then reuses it — one
-/// continuous conversation per `run_with` call (one physical hands-free
-/// session, or one browser `/ws/voice` connection), not per-utterance.
+/// The engine that should answer this turn, from an already-loaded config.
+/// Falls back to the local model when the cloud backend is selected but not
+/// fully configured — see `llm::Backend::from_config`.
+/// The synthesized wake acknowledgement, cached across wakes.
+///
+/// Carries its own `sample_rate` because the cache can outlive a backend
+/// switch: audio synthesized at 24 kHz by a cloud voice replayed at the local
+/// engine's 44.1 kHz would come out chipmunked.
+struct AckCache {
+    voice: String,
+    phrase: String,
+    lang: String,
+    samples: Vec<f32>,
+    sample_rate: u32,
+}
+
+fn tts_backend_from(config: &db::AppConfig) -> tts::Backend {
+    tts::Backend::from_config(
+        &config.tts_backend,
+        &config.openrouter_api_key,
+        &config.openrouter_tts_model,
+        &config.openrouter_tts_voice,
+    )
+}
+
+fn stt_backend_from(config: &db::AppConfig) -> asr::Backend {
+    asr::Backend::from_config(
+        &config.stt_backend,
+        &config.openrouter_api_key,
+        &config.openrouter_stt_model,
+    )
+}
+
+fn backend_from(config: &db::AppConfig) -> Backend {
+    Backend::from_config(
+        &config.llm_backend,
+        &config.openrouter_api_key,
+        &config.openrouter_model,
+    )
+}
+
+/// Same, for call sites that don't already hold a config.
+async fn backend_for(db: &Db) -> Result<Backend, OrchestratorError> {
+    Ok(backend_from(&db.get_config().await?))
+}
+
+/// Resolves the conversation this session should write into, then reuses it
+/// for the rest of the session — one continuous conversation per `run_with`
+/// call (one physical hands-free session, or one browser `/ws/voice`
+/// connection), not per-utterance.
+///
+/// On the *first* use of a session it will resume the most recent voice
+/// conversation if one is still fresh (`AppConfig::conversation_resume_
+/// minutes`), rather than always opening a blank one. Without this, memory
+/// silently ended at the session boundary: a phone that backgrounds the
+/// `/ptt` tab drops its WebSocket, and reconnecting used to land in a brand
+/// new conversation with no idea what had just been discussed — which reads
+/// to the user as the robot having no memory at all, even though history
+/// within a session was working fine. Set the setting to 0 to get the old
+/// always-fresh behavior back.
 async fn get_or_create_conversation(
     db: &Db,
     conversation_id: &mut Option<String>,
@@ -1045,7 +1445,19 @@ async fn get_or_create_conversation(
     if let Some(id) = conversation_id.as_ref() {
         return Ok(id.clone());
     }
+    let resume_minutes = db.get_config().await?.conversation_resume_minutes;
+    if let Some(id) = db.latest_active_conversation("voice", resume_minutes).await? {
+        tracing::info!(
+            conversation_id = %id,
+            resume_minutes,
+            "resuming recent voice conversation (set conversation_resume_minutes=0 in /config \
+             to always start a fresh one)"
+        );
+        *conversation_id = Some(id.clone());
+        return Ok(id);
+    }
     let id = db.create_conversation("voice").await?;
+    tracing::info!(conversation_id = %id, "started a new voice conversation");
     *conversation_id = Some(id.clone());
     Ok(id)
 }
@@ -1055,30 +1467,42 @@ async fn get_or_create_conversation(
 /// same "long conversation + RAG context can exceed n_ctx" problem.
 async fn build_chat_messages(
     db: &Db,
-    llm: &LlmEngine,
+    llm: &ChatEngine,
     conversation_id: &str,
     user_message: &str,
     rag_context: &rag::RagContext,
     max_tokens: i32,
+    motion_enabled: bool,
 ) -> Result<Vec<ChatMessage>, OrchestratorError> {
     let config = db.get_config().await?;
     let history = db.list_conversation_messages(conversation_id).await?;
 
     let system = ChatMessage {
         role: "system".to_string(),
-        content: config.system_prompt,
+        content: format!(
+            "{}{}{}",
+            config.system_prompt,
+            db::language_directive(&config.default_language),
+            // Only carried while motion is actually available — it is a
+            // meaningful chunk of prompt, and prompt length is latency here.
+            if motion_enabled { mcu_intent::MOTION_PROMPT } else { "" }
+        ),
     };
-    let mut history_messages: Vec<ChatMessage> = history
-        .iter()
-        .map(|m| ChatMessage {
-            role: m.role.as_str().to_string(),
-            content: m.text.clone(),
-        })
-        .collect();
+    let mut history_messages: Vec<ChatMessage> =
+        db::history_window(&history, config.conversation_memory_turns)
+            .iter()
+            .map(|m| ChatMessage {
+                role: m.role.as_str().to_string(),
+                content: m.text.clone(),
+            })
+            .collect();
     let mut rag_chunk_budget = rag_context.sources.len();
     let mut user_content = user_message.to_string();
 
-    let budget = llm.n_ctx() as i32 - max_tokens;
+    // Measured against whichever engine will answer: exact tokens for the
+    // local model, an estimate for a cloud one (see `llm::ChatEngine`).
+    let backend = backend_from(&config);
+    let budget = llm.prompt_budget(&backend, max_tokens);
 
     loop {
         let mut candidate = Vec::with_capacity(history_messages.len() + 3);
@@ -1095,8 +1519,7 @@ async fn build_chat_messages(
             content: user_content.clone(),
         });
 
-        let prompt = llm.format_chat_prompt(&candidate)?;
-        let n_tokens = llm.count_tokens(&prompt)? as i32;
+        let n_tokens = llm.count_prompt_tokens(&backend, &candidate)?;
         if n_tokens <= budget {
             return Ok(candidate);
         }

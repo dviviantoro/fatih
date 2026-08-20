@@ -4,7 +4,7 @@ Copy everything below the line into Claude Code to start the build.
 
 ---
 
-I'm building **Fatih**, a fully offline, Rust-native voice assistant robot
+I'm building a fully offline, Rust-native voice assistant robot platform
 running on a Jetson Orin Nano Super (67 TOPS), at `/home/nvidia/Project`.
 `llama.cpp` and `whisper.cpp` are already built there — reuse them, don't
 replace them.

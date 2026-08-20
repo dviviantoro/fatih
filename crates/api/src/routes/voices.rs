@@ -45,12 +45,23 @@ pub async fn preview_voice(
                 code: "VOICE_NOT_FOUND",
             })?;
 
-    let samples = state
+    // Pinned to the local backend on purpose: this button previews a
+    // *Supertonic voice style*, which is what `id` names. Routing it through
+    // the configured backend would make it synthesize with a cloud voice that
+    // has nothing to do with the style being previewed.
+    let out = state
         .tts
-        .synthesize(PREVIEW_TEXT.to_string(), "en".to_string(), style, 8, 1.05)
+        .synthesize(
+            &tts::Backend::Local,
+            PREVIEW_TEXT.to_string(),
+            "en".to_string(),
+            style,
+            8,
+            1.05,
+        )
         .await?;
 
-    let wav_bytes = encode_wav(&samples, state.tts.sample_rate as u32)?;
+    let wav_bytes = encode_wav(&out.samples, out.sample_rate)?;
 
     Ok(([(header::CONTENT_TYPE, "audio/wav")], wav_bytes))
 }

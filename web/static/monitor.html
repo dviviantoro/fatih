@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robot — Monitor</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 1rem; }
+  .stat-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }
+  .stat-label { font-size: 0.8rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .stat-value { font-size: 1.9rem; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .stat-value .unit { font-size: 0.95rem; font-weight: 500; color: var(--text-muted); margin-left: 0.15rem; }
+  .stat-sub { font-size: 0.78rem; color: var(--text-faint); margin-top: 0.15rem; font-variant-numeric: tabular-nums; }
+
+  /* Bars */
+  .bar { height: 0.5rem; background: var(--surface-2); border-radius: 999px; overflow: hidden; margin-top: 0.6rem; }
+  .bar > span { display: block; height: 100%; width: 0; border-radius: 999px; background: var(--accent);
+                transition: width 0.45s ease, background-color 0.45s ease; }
+  .bar.warn > span { background: var(--warning); }
+  .bar.hot  > span { background: var(--danger); }
+
+  /* Sparkline sits behind the number */
+  .spark { width: 100%; height: 2.6rem; display: block; margin-top: 0.5rem; }
+
+  .cores { display: grid; grid-template-columns: repeat(auto-fit, minmax(4.2rem, 1fr)); gap: 0.5rem; margin-top: 0.85rem; }
+  .core { font-size: 0.72rem; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+  .core .bar { margin-top: 0.25rem; height: 0.35rem; }
+
+  table.procs { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+  table.procs th { text-align: left; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em;
+                   color: var(--text-muted); font-weight: 600; padding: 0 0.5rem 0.5rem 0; }
+  table.procs td { padding: 0.42rem 0.5rem 0.42rem 0; border-top: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+  table.procs td.name { font-weight: 600; }
+  table.procs td.num { text-align: right; }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.6rem; }
+  .chip { font-size: 0.76rem; padding: 0.2rem 0.55rem; border-radius: 999px; background: var(--surface-2);
+          color: var(--text-muted); font-variant-numeric: tabular-nums; }
+  .chip.hot { background: var(--danger-soft); color: var(--danger-soft-text); }
+  .chip.warn { background: var(--warning-soft); color: var(--warning-soft-text); }
+
+  .statusline { display: flex; align-items: center; gap: 0.5rem; font-size: 0.82rem; color: var(--text-muted); margin-bottom: 1rem; }
+  .dot { width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--success); flex: none; }
+  .dot.stale { background: var(--danger); }
+  .controls { margin-left: auto; display: flex; align-items: center; gap: 0.5rem; }
+  select { font: inherit; padding: 0.25rem 0.4rem; border-radius: var(--radius-sm);
+           border: 1px solid var(--border); background: var(--surface); color: var(--text); }
+</style>
+</head>
+<body>
+<nav class="topnav">
+  <a class="brand" href="/">Home</a>
+  <div class="links">
+    <a href="/chat">Chat</a>
+    <a href="/voice">Voice</a>
+    <a href="/ptt">Phone Mic</a>
+    <a href="/handsfree">Hands-free</a>
+    <a href="/knowledge">Knowledge</a>
+    <a href="/monitor" class="current">Monitor</a>
+    <a href="/config">Config</a>
+  </div>
+</nav>
+<div class="page wide">
+  <h1>Monitor</h1>
+  <p class="hint">Live CPU, GPU, memory and power for the board, plus what
+    <code>robot-server</code> and its <code>whisper-server</code> subprocess are using. Sampled
+    once a second on the server; this page just reads the latest snapshot, so leaving it open
+    costs almost nothing.</p>
+
+  <div class="statusline">
+    <span class="dot" id="live-dot"></span>
+    <span id="live-text">connecting…</span>
+    <span class="controls">
+      <label for="refresh">Refresh</label>
+      <select id="refresh">
+        <option value="1000" selected>1s</option>
+        <option value="2000">2s</option>
+        <option value="5000">5s</option>
+        <option value="0">paused</option>
+      </select>
+    </span>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="stat-head">
+        <span class="stat-label">CPU</span>
+        <span class="stat-sub" id="cpu-freq"></span>
+      </div>
+      <div class="stat-value"><span id="cpu-pct">–</span><span class="unit">%</span></div>
+      <svg class="spark" id="cpu-spark" preserveAspectRatio="none"></svg>
+      <div class="cores" id="cores"></div>
+    </div>
+
+    <div class="card">
+      <div class="stat-head">
+        <span class="stat-label">GPU</span>
+        <span class="stat-sub" id="gpu-freq"></span>
+      </div>
+      <div class="stat-value"><span id="gpu-pct">–</span><span class="unit">%</span></div>
+      <svg class="spark" id="gpu-spark" preserveAspectRatio="none"></svg>
+      <div class="stat-sub" id="gpu-note"></div>
+    </div>
+
+    <div class="card">
+      <div class="stat-head">
+        <span class="stat-label">Memory</span>
+        <span class="stat-sub" id="mem-total"></span>
+      </div>
+      <div class="stat-value"><span id="mem-used">–</span><span class="unit">MB used</span></div>
+      <div class="bar" id="mem-bar"><span></span></div>
+      <div class="stat-sub" id="mem-sub"></div>
+      <div class="bar" id="swap-bar"><span></span></div>
+      <div class="stat-sub" id="swap-sub"></div>
+    </div>
+
+    <div class="card">
+      <div class="stat-head">
+        <span class="stat-label">Power &amp; temperature</span>
+      </div>
+      <div class="stat-value"><span id="power-total">–</span><span class="unit">W</span></div>
+      <div class="stat-sub">total board draw (VDD_IN)</div>
+      <div class="chips" id="power-chips"></div>
+      <div class="chips" id="temp-chips"></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:1rem">
+    <div class="stat-label" style="margin-bottom:0.7rem">Robot processes</div>
+    <table class="procs">
+      <thead>
+        <tr><th>Process</th><th>PID</th><th class="num">Memory</th><th class="num">CPU</th></tr>
+      </thead>
+      <tbody id="procs"><tr><td colspan="4" class="stat-sub">waiting for first sample…</td></tr></tbody>
+    </table>
+    <div class="stat-sub" id="proc-note" style="margin-top:0.7rem"></div>
+  </div>
+</div>
+<script src="/monitor.js"></script>
+</body>
+</html>

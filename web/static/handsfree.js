@@ -32,16 +32,16 @@
     bannerEl.style.display = 'none';
   }
 
-  // Fatih's replies stream in token by token, so they append to the turn
+  // The assistant's replies stream in token by token, so they append to the turn
   // that's already open rather than creating a bubble per token.
-  let currentFatihTurn = null;
+  let currentAssistantTurn = null;
 
   function addTurn(who, text) {
     const el = document.createElement('div');
     el.className = `turn ${who}`;
     const label = document.createElement('span');
     label.className = 'who';
-    label.textContent = who === 'you' ? 'You' : 'Fatih';
+    label.textContent = who === 'you' ? 'You' : 'Assistant';
     el.appendChild(label);
     el.appendChild(document.createTextNode(text));
     conversationEl.appendChild(el);
@@ -49,15 +49,15 @@
     return el;
   }
 
-  function appendFatihToken(text) {
-    if (!currentFatihTurn) currentFatihTurn = addTurn('fatih', '');
-    currentFatihTurn.appendChild(document.createTextNode(text));
+  function appendAssistantToken(text) {
+    if (!currentAssistantTurn) currentAssistantTurn = addTurn('assistant', '');
+    currentAssistantTurn.appendChild(document.createTextNode(text));
     conversationEl.scrollTop = conversationEl.scrollHeight;
   }
 
   clearBtn.addEventListener('click', () => {
     conversationEl.replaceChildren();
-    currentFatihTurn = null;
+    currentAssistantTurn = null;
   });
 
   function describeStatus(msg) {
@@ -90,14 +90,14 @@
         case 'state':
           setState(msg.value);
           // A new listening phase means the next reply is a new turn.
-          if (msg.value === 'listening') currentFatihTurn = null;
+          if (msg.value === 'listening') currentAssistantTurn = null;
           break;
         case 'transcript':
           addTurn('you', msg.text);
-          currentFatihTurn = null;
+          currentAssistantTurn = null;
           break;
         case 'response_token':
-          appendFatihToken(msg.text);
+          appendAssistantToken(msg.text);
           break;
         default:
           break;

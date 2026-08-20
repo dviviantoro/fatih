@@ -1,7 +1,11 @@
 use utoipa::OpenApi;
 
 use crate::error::ApiErrorBody;
-use crate::routes::{chat, config, conversations, documents, health, voices};
+use crate::routes::{
+    chat, config, conversations, documents, health, mcu, openrouter, system, voices, wakeword,
+};
+use crate::wakeword_models::{WakewordModelInfo, WakewordModelsList};
+use crate::wakeword_train::WakewordTrainingStatus;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -22,6 +26,17 @@ use crate::routes::{chat, config, conversations, documents, health, voices};
         health::get_health,
         health::get_server_info,
         health::get_handsfree_status,
+        wakeword::start_retrain,
+        wakeword::get_retrain_status,
+        wakeword::list_models,
+        wakeword::activate_model,
+        system::get_system_stats,
+        openrouter::list_openrouter_models,
+        openrouter::test_openrouter,
+        openrouter::list_tts_models,
+        openrouter::test_openrouter_voice,
+        mcu::list_ports,
+        mcu::test_movement,
     ),
     components(schemas(
         db::Document,
@@ -46,8 +61,29 @@ use crate::routes::{chat, config, conversations, documents, health, voices};
         health::Health,
         health::ServerInfo,
         health::HandsFreeStatusBody,
+        wakeword::RetrainRequest,
+        WakewordTrainingStatus,
+        wakeword::ActivateModelRequest,
+        WakewordModelInfo,
+        WakewordModelsList,
+        openrouter::OpenRouterModelOption,
+        openrouter::OpenRouterModels,
+        openrouter::TestRequest,
+        openrouter::TestResponse,
+        mcu::McuPorts,
+        mcu::McuTestResponse,
+        openrouter::TtsModelOption,
+        openrouter::TtsModels,
+        openrouter::VoiceTestRequest,
+        crate::system_stats::SystemStats,
+        crate::system_stats::CpuStats,
+        crate::system_stats::MemoryStats,
+        crate::system_stats::GpuStats,
+        crate::system_stats::ThermalZone,
+        crate::system_stats::PowerRail,
+        crate::system_stats::ProcessStats,
         ApiErrorBody,
     )),
-    tags((name = "fatih", description = "Fatih voice assistant API"))
+    tags((name = "robot", description = "Robot voice assistant API"))
 )]
 pub struct ApiDoc;

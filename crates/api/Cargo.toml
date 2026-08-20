@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "fatih-server"
+name = "robot-server"
 path = "src/main.rs"
 
 [dependencies]
@@ -20,6 +20,7 @@ tts.workspace = true
 asr.workspace = true
 audio.workspace = true
 orchestrator.workspace = true
+mcu.workspace = true
 rag.workspace = true
 hound = "3.5"
 axum = { version = "0.8", features = ["multipart", "ws"] }
@@ -32,5 +33,9 @@ toml = "0.8"
 sha2 = "0.10"
 uuid.workspace = true
 axum-server = { version = "0.8.0", features = ["tls-rustls"] }
+# Direct dependency only so `main` can install a rustls crypto provider
+# explicitly — see `install_crypto_provider`. Version must track the one
+# axum-server/reqwest resolve to, or the install targets a different registry.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 rcgen = "0.14.8"
 if-addrs = "0.15.0"

@@ -1,4 +1,4 @@
-# Fatih
+# Robot
 
 A fully offline, Rust-native voice assistant robot for the **Jetson Orin Nano
 Super**: wake-word detection → speech-to-text → RAG-augmented LLM reasoning →
@@ -43,9 +43,9 @@ project was built against.
 | `audio` | `cpal` mic capture / speaker playback, barge-in support |
 | `orchestrator` | The hands-free state machine tying wake→listen→transcribe→route→generate→speak together |
 | `db` | SQLite access layer (`rusqlite`) |
-| `api` | `axum` HTTP + WebSocket server, Swagger UI, static web UI — the `fatih-server` binary |
+| `api` | `axum` HTTP + WebSocket server, Swagger UI, static web UI — the `robot-server` binary |
 
-One binary, `fatih-server`, runs everything: the web API/UI *and* the
+One binary, `robot-server`, runs everything: the web API/UI *and* the
 hands-free orchestrator loop (against physical audio hardware when
 available) at the same time.
 
@@ -97,8 +97,9 @@ shot instead, since TTS produces whole chunks, not a continuous stream.
 
 ```
 IDLE_LISTENING → (wake word ≥ threshold, 2 consecutive frames)
-ACK            → play a short "Fatih!" ack, synthesized fresh each time so
-                 it reflects whatever voice/language is currently configured
+ACK            → play the configured ack phrase (short, e.g. "Yes?"),
+                 synthesized fresh each time so it reflects whatever
+                 voice/language is currently configured
 LISTENING      → VAD-gated recording; idle-timeout timer runs until speech
                  starts, then only trailing-silence ends the turn
 TRANSCRIBING   → whisper-server subprocess; noise-tag filter applied (see
@@ -254,7 +255,7 @@ repo (`../whisper.cpp` relative to the repo root):
 
 ```bash
 cd ~/Project   # or wherever you keep both
-git clone <this-repo-url> fatih
+git clone <this-repo-url> robot
 git clone https://github.com/ggerganov/whisper.cpp
 cd whisper.cpp
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=87
@@ -268,7 +269,7 @@ cmake --build build --config Release -j"$(nproc)"
 `models/` is gitignored (large binary files) — fetch them once:
 
 ```bash
-cd fatih
+cd robot
 mkdir -p models/{llm,asr,tts,embedding,wakeword}
 
 # LLM — Qwen2.5-3B-Instruct, Q4_K_M quantization (~2.1GB)
@@ -280,6 +281,15 @@ bash ../whisper.cpp/models/download-ggml-model.sh base   ../whisper.cpp/models
 bash ../whisper.cpp/models/download-ggml-model.sh small  ../whisper.cpp/models
 cp ../whisper.cpp/models/ggml-base.bin  models/asr/base.bin
 cp ../whisper.cpp/models/ggml-small.bin models/asr/small.bin
+
+# Optional, more accurate ASR — large-v3-turbo. Any .bin dropped in
+# models/asr/ shows up in /config's "Speech-to-text model" dropdown, so you
+# can A/B them by switching + restarting. See RESOURCE.md for measured
+# RAM/latency of each on the Orin Nano.
+curl -L -o models/asr/large-v3-turbo-q5_0.bin \
+  "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"   # 547MB
+curl -L -o models/asr/large-v3-turbo.bin \
+  "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"        # 1.5GB
 
 # Supertonic TTS — ONNX pipeline + voice styles (~380MB)
 huggingface-cli download Supertone/supertonic --local-dir models/tts --exclude "*.yml" "README.md" "LICENSE" ".gitattributes"
@@ -295,9 +305,9 @@ curl -L -o models/wakeword/melspectrogram.onnx  "https://github.com/dscripka/ope
 curl -L -o models/wakeword/embedding_model.onnx "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/embedding_model.onnx"
 ```
 
-**The custom "fatih" wake-word classifier** (`models/wakeword/fatih_v1.onnx`)
+**The custom "fatih" wake-word classifier** (`models/wakeword/wakeword_v1.onnx`)
 is this project's own trained artifact — see
-[Custom wake-word model](#custom-wake-word-model-fatih_v1onnx) below. It is
+[Custom wake-word model](#custom-wake-word-model-wakeword_v1onnx) below. It is
 currently also gitignored (everything under `models/` is); if you're working
 from a fresh clone rather than this exact machine, you'll need to retrain it
 (instructions below) or copy it over from a machine that has it. **Consider
@@ -316,7 +326,7 @@ differ from the defaults above.
 
 ```bash
 cargo build --release
-cargo run --release --bin fatih-server
+cargo run --release --bin robot-server
 ```
 
 First build compiles `llama-cpp-sys-2` (CUDA) and `whisper-rs-sys`-adjacent
@@ -324,7 +334,7 @@ crates from scratch — expect this to take a while (15-20+ minutes) the very
 first time; subsequent builds are incremental. First **run** also takes a
 minute or so to load the LLM/ASR/TTS/embedding models into memory.
 
-Once you see `fatih-server listening on 0.0.0.0:8080` in the logs, open:
+Once you see `robot-server listening on 0.0.0.0:8080` in the logs, open:
 
 - **`http://<host>:8080/`** — dashboard (orchestrator state, recent
   conversation, quick links)
@@ -337,7 +347,14 @@ Once you see `fatih-server listening on 0.0.0.0:8080` in the logs, open:
   Test directly on the Jetson (`http://localhost:8080/voice`) or set up
   HTTPS for LAN access.
 - **`http://<host>:8080/knowledge`** — upload and manage documents
-- **`http://<host>:8080/config`** — system prompt, voice, thresholds
+- **`http://<host>:8080/monitor`** — live CPU / GPU / memory / power /
+  temperature for the board, plus per-process memory and CPU for
+  `robot-server` and its `whisper-server` subprocess. A much smaller
+  answer to the question `jtop` answers; see below.
+- **`http://<host>:8080/config`** — system prompt, voice, thresholds,
+  conversation memory, and the LLM / embedding / speech-to-text model
+  pickers (model swaps need a `robot-server` restart — they are not
+  hot-reloadable)
 - **`http://<host>:8080/swagger-ui`** — interactive REST API docs
 
 If a mic/speaker is physically attached to the Jetson, the same backend
@@ -346,34 +363,288 @@ no separate process needed. If no audio hardware is present,
 `orchestrator::run` fails fast at startup and logs a warning; everything
 else keeps working normally.
 
-## Custom wake-word model (`fatih_v1.onnx`)
+## Resource monitoring (`/monitor`)
+
+On a board with 7.4GB of unified CPU+GPU memory, "what is using the memory
+right now" is a question you ask constantly — `RESOURCE.md` covers the
+measured steady state, and `/monitor` shows the live version:
+
+- **CPU** — aggregate and per-core busy percentage, with per-core frequency
+- **GPU** — busy percentage and current/max clock (the GPU idles at 306 MHz
+  and boosts to 918 MHz under load, which is a good at-a-glance signal that
+  inference is actually running on the GPU and not silently on the CPU)
+- **Memory** — used/available and swap, using `MemAvailable` rather than
+  `MemFree`, which is the number that actually predicts an OOM here
+- **Power and temperature** — the board's three INA3221 rails (`VDD_IN` is
+  total draw) and every populated thermal zone
+- **Robot processes** — resident memory and CPU for `robot-server` and the
+  `whisper-server` subprocess, the two largest consumers
+
+Everything is read directly from `/proc` and `/sys` in Rust — there is no
+`tegrastats` or `jtop` subprocess to supervise. One background task samples
+once a second into a shared snapshot and `GET /api/system` serves the latest
+one, so any number of open browser tabs costs the same as none. The page
+polls at a selectable 1s/2s/5s (or pause) and stops polling entirely while
+the tab is hidden.
+
+## Backends: offline (default) or OpenRouter
+
+Each of the three model stages picks its own backend independently in
+`/config`, so you can run (say) a cloud LLM with local speech, or local
+everything. **All three default to local, and nothing leaves the device
+unless you change one.** They share a single OpenRouter API key.
+
+| Stage | Offline (default) | Online |
+|---|---|---|
+| **LLM** | llama.cpp model from `config.toml` | OpenRouter `/chat/completions` |
+| **Speech-to-text** | bundled `whisper-server` | OpenRouter `/audio/transcriptions` |
+| **Text-to-speech** | Supertonic on-device | OpenRouter `/audio/speech` |
+
+Shared behaviour across all three:
+
+- **Switching is immediate** — no restart, unlike changing model *paths*. The
+  local engines stay loaded, so switching back is instant.
+- **Half-configured falls back to local**, with a warning. A missing key or
+  model leaves a working robot rather than a mute/deaf one.
+- **A failed cloud request falls back to local for that turn** rather than
+  losing it: a failed transcription is retried on local whisper, and a failed
+  synthesis speaks that sentence in the local voice.
+- **The API key is never sent back to the browser** — `GET /api/config`
+  exposes only `openrouter_api_key_set` and the last four characters.
+
+> **This is the one feature that opts out of the project's offline
+> guarantee**, by design, as an explicit per-deployment choice. Online LLM
+> sends prompts, history and retrieved document text; online speech-to-text
+> uploads **recorded audio of everything the robot hears**; online
+> text-to-speech sends the text of every spoken reply.
+
+### Picking models
+
+- **LLM** — typeahead over the full catalogue (400+), with context window and
+  price per model.
+- **Speech-to-text** — filtered to models that accept audio input (~38), so
+  the list is only things that can actually transcribe.
+- **Text-to-speech** — a dropdown of known speech models plus any catalogue
+  model that emits audio. The dedicated speech models that serve
+  `/audio/speech` are *not* in OpenRouter's chat catalogue, and the handful
+  that are mostly generate music, so this list is curated and marked
+  *(suggested)*. **Use "▶ Test voice"** — it synthesizes a phrase and plays it
+  in the browser — to confirm a model/voice works for your account before
+  saving it.
+- **"Test connection"** (LLM) sends one tiny completion and reports the
+  provider's own error message, so a bad key, a rate limit, and no route to
+  the internet are told apart.
+
+Sample rate travels *with* synthesized audio rather than being read from the
+engine, because Supertonic emits 44.1 kHz and cloud providers commonly 24 kHz
+— mismatching the two is what makes speech play back chipmunked.
+
+## LLM backend detail
+
+By default every model runs on the device and nothing leaves it. `/config` →
+**LLM backend** can instead point chat, voice, and document ingestion at a
+cloud model through [OpenRouter](https://openrouter.ai):
+
+| Setting | Meaning |
+|---|---|
+| **Offline — local model on this device** *(default)* | The llama.cpp model from `config.toml`. No network. |
+| **Online — OpenRouter API** | Prompts are answered by a cloud model. Needs an API key and a model id. |
+
+> **This is the one feature that opts out of the project's offline
+> guarantee.** Selecting online sends your prompts, conversation history, and
+> any text retrieved from your uploaded documents to OpenRouter and on to
+> whichever provider serves the model you choose. It contradicts `CLAUDE.md`'s
+> hard constraint #2 by design, as an explicit per-deployment choice — the
+> default remains fully local.
+
+Details worth knowing:
+
+- **Switching is immediate** — no restart, unlike changing model *paths*. The
+  local model stays loaded either way, so switching back is instant.
+- **Half-configured falls back to local.** Selecting online without both a key
+  and a model logs a warning and uses the local model, so a typo leaves a
+  working robot rather than a mute one.
+- **The API key is never sent back to the browser.** `GET /api/config` exposes
+  only `openrouter_api_key_set` and the last four characters. Saving the form
+  with the key field empty keeps the stored key; removing it is a separate
+  explicit action.
+- **The model list is fetched live** from OpenRouter (400+ models, with context
+  window and price), and the field also accepts a typed id so a known model can
+  be configured without the list loading.
+- **"Test connection"** sends one tiny completion and reports the real outcome
+  — the API's own message on failure, so a bad key, a rate limit, and no route
+  to the internet are told apart.
+- **Streaming works the same either way**, so sentence-boundary chunking and
+  the TTS handoff are unchanged (`CLAUDE.md` §6).
+- Only `/config` ever reaches the internet on the local backend; chat and voice
+  turns make no outbound requests at all.
+
+## Robot behaviour, motion, and compute placement
+
+All of this lives on `/config`'s **Robot** tab (and the per-stage device
+pickers on the Language model / Speech tabs).
+
+### Interaction mode
+
+| Mode | Behaviour |
+|---|---|
+| **Wake word** *(default)* | Say the wake word, get an ack, then ask. |
+| **Natural** | No wake gate and no ack — anything you say becomes a question. |
+
+Natural mode only suits a room the robot has to itself: *every* utterance it
+picks up, including other people talking, becomes a turn.
+
+### Interrupting a reply (barge-in)
+
+Saying the **wake word** while the robot is talking cuts it off, flushes
+queued audio, and drops straight back to listening — no second wake needed.
+The partial reply is still saved to history, because it was spoken aloud.
+
+It listens for the wake word specifically rather than any speech, and that is
+a hardware constraint, not a preference: **this board has no acoustic echo
+cancellation**, so with the mic live during playback a loudness/VAD trigger
+fires on the robot's own voice. The trained detector doesn't, because the
+robot never says its own wake word. The mic is only muted when barge-in is
+off. Browser voice sessions get an `interrupt` event so they flush their own
+buffered audio instead of talking over you.
+
+### Compute device per offline stage
+
+The LLM, speech-to-text, and text-to-speech engines each choose **GPU**
+(default) or **CPU**. All three are restart-only — the device is fixed when
+the model loads. Useful because the GPU shares one 7.4 GB pool with the CPU,
+so moving a stage off it frees working set for the others; it's also how you
+isolate whether a stage is genuinely CUDA-accelerated. GPU still falls back
+to CPU on its own if CUDA is unavailable.
+
+### Microcontroller (emotion, wheels, arms)
+
+Optional link to a motion controller over USB/UART. Modes: **not attached**
+(default), **serial**, or **simulated** (frames logged, no hardware — so the
+whole path can be tested before the robot exists).
+
+The protocol is **JSON Lines over serial**, one object per line, documented in
+`crates/mcu/src/protocol.rs`:
+
+```
+{"cmd":"emotion","emotion":"happy"}
+{"cmd":"drive","vx":0.5,"vy":0.0,"omega":0.0,"ms":800}
+{"cmd":"upper_arm","side":"left","pitch":45,"roll":0,"ms":600}
+{"cmd":"forearm","side":"right","bend":90,"twist":0,"ms":600}
+{"cmd":"stop"}
+{"cmd":"ping"}
+```
+
+Firmware answers `{"ok":true}`; the host logs replies but **never waits for
+them**, so a wedged servo can't stop the robot from talking. Design rules the
+firmware can rely on:
+
+- **Every motion command is time-bounded** (`ms`, 50–5000) and the firmware is
+  expected to stop when the window expires. That's a deadman switch: if the
+  host dies mid-drive, the robot stops instead of driving into a wall.
+- **Velocities are normalized −1..1**, not physical units — the firmware owns
+  the mapping to its own geometry. Angles are degrees.
+- **Values are clamped host-side** before transmission (NaN included), so
+  firmware can trust its inputs.
+
+"Let the assistant move the robot" is **off by default**: it hands physical
+actuators to a language model. When on, the model may append one
+`<robot>...</robot>` block after its reply; the block is stripped from the
+*streamed* text before it reaches TTS, so the robot never reads JSON aloud,
+and it's excluded from saved history too.
+
+## Conversation memory (context window)
+
+The assistant follows the thread of a conversation rather than answering
+each utterance cold. Two `/config` settings control it, because "the robot
+forgot what we were talking about" has two different causes:
+
+| Setting | Default | What it controls |
+|---|---|---|
+| **Remember last N exchanges** (`conversation_memory_turns`) | 8 | How many recent user+assistant pairs are replayed into the prompt. **0 = one-shot**, no memory at all. |
+| **Resume previous conversation within (minutes)** (`conversation_resume_minutes`) | 30 | Whether a *new voice session* continues the most recent voice conversation instead of starting blank. **0 = always start fresh.** |
+
+The first bounds how much is remembered. History is replayed through the
+same shared helper (`db::history_window`) on every path — typed chat,
+browser `/voice`, phone `/ptt`, and the physical hands-free loop — so they
+can't drift apart, and it is still trimmed further if it would overflow the
+model's context window. Both take effect on the next turn; no restart.
+
+The second is what makes memory survive a **dropped connection**. Each
+WebSocket connect and each `robot-server` restart used to open a brand-new
+conversation, so a phone locking its screen or backgrounding the `/ptt` tab
+came back with no idea what had just been discussed — even though history
+*within* a session had always worked. Now a new voice session rejoins the
+last voice conversation if it was active recently. Conversations that never
+received a message are skipped, and typed-chat conversations are never
+resumed by a voice session.
+
+Set `conversation_resume_minutes` to 0 if you would rather every wake start
+a clean slate.
+
+## Custom wake-word model (`wakeword_v1.onnx`, and training/switching phrases)
 
 The "fatih" wake word was trained entirely from **synthetic data generated
-by this project's own Supertonic TTS** — no microphone recordings needed.
-Rough outline (see `crates/wakeword/` and the training script referenced in
-its tests for full detail):
+by this project's own Supertonic TTS** — no microphone recordings needed —
+using the same pipeline described below. This deployment currently runs a
+"Roger" model trained the same way; `wakeword_v1.onnx` ("fatih") is kept
+on disk rather than deleted, so switching back never needs retraining.
 
-1. Batch-synthesize hundreds of "fatih" utterances across all 10 voices, 3
-   languages (en/id/ar), and varying speeds — via
-   `cargo run --release -p tts --bin tts-gen-wakeword-clips`.
-2. Synthesize adversarial/generic negative phrases the same way, plus real
-   speech chunks (e.g. a public-domain speech recording) as hard negatives.
-3. Compute openWakeWord-style melspectrogram → embedding features for every
-   clip (Python, one-time, via `openwakeword`'s own feature extractor for
-   numerical parity with the Rust runtime pipeline).
-4. Train a small classifier head (PyTorch, CPU, a few hundred training
-   steps) and export to ONNX.
+`/config`'s "Wake word" section has two parts:
 
-On held-out voices/languages never seen during training, `fatih_v1.onnx`
-scores >0.998 on positive detections and <0.01 on unrelated speech —
-verified against the actual Rust inference pipeline in
-`crates/wakeword/tests/pipeline_validation.rs` (run with
+- **Active wake word** — a dropdown of every model ever trained on this
+  device (backed by `GET /api/wakeword/models`, which scans
+  `models/wakeword/*.onnx`), plus an "Activate" button. Activating
+  re-points `config.toml`'s `wakeword_classifier_filename` at the chosen
+  file and syncs `AppConfig.wake_phrase` (the fuzzy ASR-backup target) to
+  match — but per CLAUDE.md, model paths aren't hot-reloadable, so it only
+  takes effect on the next `robot-server` restart.
+- **Train a new wake word** — a text field + button for a phrase not yet
+  in the dropdown. Runs `scripts/train_wakeword.py` as a background job
+  with a live progress bar (`POST`/`GET /api/wakeword/retrain`); once done,
+  the new model is added to the dropdown above (not activated
+  automatically — activating is a separate, deliberate step).
+
+To train from the command line instead of `/config`, either build the
+Python environment once and run the script directly, or reuse
+`scripts/.venv` if `/config` has already created it:
+
+```bash
+python3 -m venv scripts/.venv   # one-time
+scripts/.venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+scripts/.venv/bin/pip install numpy scipy onnx openwakeword
+scripts/.venv/bin/python scripts/train_wakeword.py "YourPhrase" \
+    --output models/wakeword/wakeword_yourphrase.onnx
+```
+
+`scripts/train_wakeword.py` (Python, one-time/offline — CLAUDE.md's
+explicit exception to the Rust-only rule):
+
+1. Batch-synthesizes clips of the target phrase across all 10 voices, 3
+   languages (en/id/ar), and varying speeds — via the already-built
+   `tts-gen-wakeword-clips` Rust binary (`cargo build --release -p tts
+   --bin tts-gen-wakeword-clips`).
+2. Synthesizes adversarial/generic negative phrases the same way, plus real
+   speech (`crates/wakeword/tests/fixtures/jfk_negative.wav`) and the
+   repo's other wake-phrase fixtures as hard negatives.
+3. Computes openWakeWord-style melspectrogram → embedding features for
+   every clip via the pip `openwakeword` package's own feature extractor,
+   pointed at *this repo's* `models/wakeword/*.onnx` shared assets (not
+   openwakeword's bundled copies) for numerical parity with the Rust
+   runtime pipeline.
+4. Trains a small classifier head (PyTorch, CPU, ~400 training steps) and
+   exports it to ONNX, then sanity-checks it against held-out synthesized
+   clips and the real JFK speech fixture before reporting success.
+
+On held-out voices/languages never seen during training, `wakeword_v1.onnx`
+(the original "fatih" model) scores >0.998 on positive detections and
+<0.01 on unrelated speech — verified against the actual Rust inference
+pipeline in `crates/wakeword/tests/pipeline_validation.rs` (run with
 `cargo test -p wakeword -- --include-ignored`, since it needs the real
 model files). **Known limitation**: it has at least one false-positive gap
 on close phonetic neighbors — "fatty" scores ~0.985. This is an expected
-limitation of a synthetic-only v1 dataset; retraining with real microphone
-recordings once hardware is attached (mixing them into the same pipeline)
-would be the natural next step.
+limitation of a synthetic-only dataset; retraining with real microphone
+recordings mixed into the same pipeline would improve on it further.
 
 ## Testing
 
@@ -395,7 +666,7 @@ present in CI.
   against `/ws/voice`, and interactively via the browser `/voice` page. What
   hasn't been tested is the `cpal` physical-device path specifically —
   pending a mic/speaker actually being attached to the Jetson.
-- **`fatih_v1.onnx` false-positive gap** on "fatty" (see above).
+- **`wakeword_v1.onnx` false-positive gap** on "fatty" (see above).
 - **UI uses plain static HTML + vanilla JS**, not htmx/askama as
   `ui_architecture.md` suggests — this matches the pattern already shipped
   for `/voice` and avoids vendoring htmx for fully-offline use; revisit if
@@ -408,14 +679,14 @@ present in CI.
 - **Always stop the server with Ctrl+C/SIGTERM, not `kill -9`** — graceful
   shutdown is what actually kills the `whisper-server` subprocess
   (`kill_on_drop` only fires on a real Rust `Drop`, which `SIGKILL` never
-  triggers). A hard-killed `fatih-server` leaves an ~800MB orphaned
+  triggers). A hard-killed `robot-server` leaves an ~800MB orphaned
   `whisper-server` process behind; check `ps aux | grep whisper-server` if
   memory seems to be leaking across restarts during development.
 
 ## Project layout
 
 ```
-fatih/
+robot/
 ├── Cargo.toml               # workspace root
 ├── .cargo/config.toml       # CMAKE_CUDA_ARCHITECTURES pin for Jetson Orin
 ├── config.toml              # local config (gitignored; copied from config.example.toml)

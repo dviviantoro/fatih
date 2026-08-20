@@ -19,6 +19,15 @@ fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
         M::up(include_str!("../migrations/0001_init.sql")),
         M::up(include_str!("../migrations/0002_extracted_metadata.sql")),
+        M::up(include_str!("../migrations/0003_wake_phrase.sql")),
+        M::up(include_str!("../migrations/0004_asr_model_path.sql")),
+        M::up(include_str!("../migrations/0005_conversation_memory.sql")),
+        M::up(include_str!("../migrations/0006_openrouter.sql")),
+        M::up(include_str!("../migrations/0007_stt_backend.sql")),
+        M::up(include_str!("../migrations/0008_tts_backend.sql")),
+        M::up(include_str!("../migrations/0009_compute_device.sql")),
+        M::up(include_str!("../migrations/0010_robot_mode.sql")),
+        M::up(include_str!("../migrations/0011_mcu.sql")),
     ])
 }
 
@@ -64,6 +73,33 @@ fn parse_message_role(s: &str, col: usize) -> rusqlite::Result<MessageRole> {
     }
 }
 
+/// Last four characters of a secret, for a "which key is this?" hint that
+/// reveals nothing useful. Short or empty secrets produce no hint at all
+/// rather than leaking a meaningful fraction of themselves.
+fn key_hint(secret: &str) -> String {
+    let secret = secret.trim();
+    if secret.chars().count() < 8 {
+        return String::new();
+    }
+    let tail: String = secret
+        .chars()
+        .skip(secret.chars().count().saturating_sub(4))
+        .collect();
+    format!("…{tail}")
+}
+
+/// Normalizes a stored compute-device value, defaulting to `"gpu"`.
+///
+/// Anything unrecognized becomes `"gpu"` rather than being passed through: a
+/// typo here would otherwise silently decide where a model runs, and the GPU
+/// path already falls back to CPU on its own if CUDA is unavailable.
+fn device_or_gpu(raw: Option<String>) -> String {
+    match raw.as_deref().map(str::trim) {
+        Some("cpu") => "cpu".to_string(),
+        _ => "gpu".to_string(),
+    }
+}
+
 fn set_config_value(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO app_config (key, value, updated_at)
@@ -95,6 +131,10 @@ impl Db {
                 let (k, v) = row?;
                 map.insert(k, v);
             }
+            // Pulled out before the struct literal so the derived
+            // `*_set`/`*_hint` fields can be computed from it without
+            // borrowing a partially-built value.
+            let openrouter_api_key = map.remove("openrouter_api_key").unwrap_or_default();
             Ok(AppConfig {
                 system_prompt: map.remove("system_prompt").unwrap_or_default(),
                 tts_voice: map.remove("tts_voice").unwrap_or_default(),
@@ -120,6 +160,62 @@ impl Db {
                     .unwrap_or(1.0),
                 llm_model_path: map.remove("llm_model_path").unwrap_or_default(),
                 embedding_model_path: map.remove("embedding_model_path").unwrap_or_default(),
+                asr_model_path: map.remove("asr_model_path").unwrap_or_default(),
+                llm_backend: map
+                    .remove("llm_backend")
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "local".to_string()),
+                openrouter_model: map.remove("openrouter_model").unwrap_or_default(),
+                stt_backend: map
+                    .remove("stt_backend")
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "local".to_string()),
+                openrouter_stt_model: map.remove("openrouter_stt_model").unwrap_or_default(),
+                tts_backend: map
+                    .remove("tts_backend")
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "local".to_string()),
+                openrouter_tts_model: map.remove("openrouter_tts_model").unwrap_or_default(),
+                mcu_mode: match map.remove("mcu_mode").as_deref().map(str::trim) {
+                    Some("serial") => "serial".to_string(),
+                    Some("simulated") => "simulated".to_string(),
+                    _ => "off".to_string(),
+                },
+                mcu_port: map.remove("mcu_port").unwrap_or_default(),
+                mcu_baud: map
+                    .remove("mcu_baud")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(115_200),
+                mcu_motion_from_llm: map
+                    .remove("mcu_motion_from_llm")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false),
+                robot_mode: match map.remove("robot_mode").as_deref().map(str::trim) {
+                    Some("natural") => "natural".to_string(),
+                    _ => "wake_word".to_string(),
+                },
+                barge_in_enabled: map
+                    .remove("barge_in_enabled")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(true),
+                llm_device: device_or_gpu(map.remove("llm_device")),
+                stt_device: device_or_gpu(map.remove("stt_device")),
+                tts_device: device_or_gpu(map.remove("tts_device")),
+                openrouter_tts_voice: map
+                    .remove("openrouter_tts_voice")
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "alloy".to_string()),
+                openrouter_api_key_set: !openrouter_api_key.trim().is_empty(),
+                openrouter_api_key_hint: key_hint(&openrouter_api_key),
+                openrouter_api_key,
+                conversation_memory_turns: map
+                    .remove("conversation_memory_turns")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(8),
+                conversation_resume_minutes: map
+                    .remove("conversation_resume_minutes")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(30),
                 extraction_prompt: map
                     .remove("extraction_prompt")
                     .filter(|v| !v.trim().is_empty())
@@ -133,6 +229,14 @@ impl Db {
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| "Yes bos!".to_string()),
                 vocabulary_hints: map.remove("vocabulary_hints").unwrap_or_default(),
+                default_language: map
+                    .remove("default_language")
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "indonesian".to_string()),
+                wake_phrase: map
+                    .remove("wake_phrase")
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "fatih".to_string()),
             })
         })
         .await
@@ -168,6 +272,73 @@ impl Db {
             if let Some(v) = &update.embedding_model_path {
                 set_config_value(&tx, "embedding_model_path", v)?;
             }
+            if let Some(v) = &update.asr_model_path {
+                set_config_value(&tx, "asr_model_path", v)?;
+            }
+            if let Some(v) = &update.llm_backend {
+                set_config_value(&tx, "llm_backend", v)?;
+            }
+            if let Some(v) = &update.openrouter_model {
+                set_config_value(&tx, "openrouter_model", v)?;
+            }
+            if let Some(v) = &update.stt_backend {
+                set_config_value(&tx, "stt_backend", v)?;
+            }
+            if let Some(v) = &update.openrouter_stt_model {
+                set_config_value(&tx, "openrouter_stt_model", v)?;
+            }
+            if let Some(v) = &update.mcu_mode {
+                set_config_value(&tx, "mcu_mode", v)?;
+            }
+            if let Some(v) = &update.mcu_port {
+                set_config_value(&tx, "mcu_port", v)?;
+            }
+            if let Some(v) = update.mcu_baud {
+                set_config_value(&tx, "mcu_baud", &v.to_string())?;
+            }
+            if let Some(v) = update.mcu_motion_from_llm {
+                set_config_value(&tx, "mcu_motion_from_llm", if v { "1" } else { "0" })?;
+            }
+            if let Some(v) = &update.robot_mode {
+                set_config_value(&tx, "robot_mode", v)?;
+            }
+            if let Some(v) = update.barge_in_enabled {
+                set_config_value(&tx, "barge_in_enabled", if v { "1" } else { "0" })?;
+            }
+            if let Some(v) = &update.llm_device {
+                set_config_value(&tx, "llm_device", v)?;
+            }
+            if let Some(v) = &update.stt_device {
+                set_config_value(&tx, "stt_device", v)?;
+            }
+            if let Some(v) = &update.tts_device {
+                set_config_value(&tx, "tts_device", v)?;
+            }
+            if let Some(v) = &update.tts_backend {
+                set_config_value(&tx, "tts_backend", v)?;
+            }
+            if let Some(v) = &update.openrouter_tts_model {
+                set_config_value(&tx, "openrouter_tts_model", v)?;
+            }
+            if let Some(v) = &update.openrouter_tts_voice {
+                set_config_value(&tx, "openrouter_tts_voice", v)?;
+            }
+            // Order matters: an explicit clear wins over a submitted key, so
+            // a form that posts both (stale field + "remove") still removes.
+            if let Some(v) = &update.openrouter_api_key {
+                if !v.trim().is_empty() {
+                    set_config_value(&tx, "openrouter_api_key", v.trim())?;
+                }
+            }
+            if update.clear_openrouter_api_key.unwrap_or(false) {
+                set_config_value(&tx, "openrouter_api_key", "")?;
+            }
+            if let Some(v) = update.conversation_memory_turns {
+                set_config_value(&tx, "conversation_memory_turns", &v.to_string())?;
+            }
+            if let Some(v) = update.conversation_resume_minutes {
+                set_config_value(&tx, "conversation_resume_minutes", &v.to_string())?;
+            }
             if let Some(v) = &update.extraction_prompt {
                 set_config_value(&tx, "extraction_prompt", v)?;
             }
@@ -179,6 +350,12 @@ impl Db {
             }
             if let Some(v) = &update.vocabulary_hints {
                 set_config_value(&tx, "vocabulary_hints", v)?;
+            }
+            if let Some(v) = &update.default_language {
+                set_config_value(&tx, "default_language", v)?;
+            }
+            if let Some(v) = &update.wake_phrase {
+                set_config_value(&tx, "wake_phrase", v)?;
             }
             tx.commit()?;
             Ok(())
@@ -345,6 +522,44 @@ impl Db {
                 |row| row.get(0),
             )?;
             Ok(count > 0)
+        })
+        .await
+    }
+
+    /// The most recent conversation on `channel` whose last message is
+    /// newer than `within_minutes`, if any — used to let a new voice session
+    /// pick up where the last one left off instead of starting blank (see
+    /// `AppConfig::conversation_resume_minutes`).
+    ///
+    /// Conversations with no messages at all are skipped: an aborted session
+    /// that never got a word in is not a topic worth resuming, and resuming
+    /// it would just leak empty rows forward.
+    pub async fn latest_active_conversation(
+        &self,
+        channel: &str,
+        within_minutes: i64,
+    ) -> Result<Option<String>, DbError> {
+        if within_minutes <= 0 {
+            return Ok(None);
+        }
+        let channel = channel.to_string();
+        with_conn(self.conn.clone(), move |conn| {
+            let cutoff = format!("-{within_minutes} minutes");
+            let id = conn
+                .query_row(
+                    "SELECT c.id
+                     FROM conversations c
+                     JOIN messages m ON m.conversation_id = c.id
+                     WHERE c.channel = ?1
+                     GROUP BY c.id
+                     HAVING MAX(m.created_at) >= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?2)
+                     ORDER BY MAX(m.created_at) DESC
+                     LIMIT 1",
+                    rusqlite::params![channel, cutoff],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(id)
         })
         .await
     }

@@ -4,7 +4,7 @@ port = 8080
 tls_port = 8443
 
 [database]
-path = "data/fatih.db"
+path = "data/robot.db"
 
 [models]
 llm_gguf_path = "models/llm/model.gguf"
@@ -12,7 +12,7 @@ whisper_model_path = "models/asr/small.bin"
 whisper_server_bin = "../whisper.cpp/build/bin/whisper-server"
 whisper_server_port = 8090
 wakeword_model_dir = "models/wakeword"
-wakeword_classifier_filename = "fatih_v1.onnx"
+wakeword_classifier_filename = "wakeword_v1.onnx"
 tts_model_dir = "models/tts"
 embedding_model_path = "models/embedding/model.onnx"
 embedding_tokenizer_path = "models/embedding/tokenizer.json"

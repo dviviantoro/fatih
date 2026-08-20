@@ -35,8 +35,12 @@ pub async fn update_config(
 pub struct ModelOption {
     pub filename: String,
     /// Absolute-ish path (as configured), suitable to save straight into
-    /// `AppConfig.llm_model_path` / `embedding_model_path`.
+    /// `AppConfig.llm_model_path` / `embedding_model_path` / `asr_model_path`.
     pub path: String,
+    /// File size in bytes. Surfaced so `/config` can show what a switch costs
+    /// in RAM before you restart into it — on this board that is the whole
+    /// question (see `RESOURCE.md`).
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -45,6 +49,9 @@ pub struct AvailableModels {
     pub llm: Vec<ModelOption>,
     /// `.onnx` files found alongside `config.toml`'s configured embedding model.
     pub embedding: Vec<ModelOption>,
+    /// `.bin` files found alongside `config.toml`'s configured whisper.cpp
+    /// ASR model — e.g. `small.bin` vs `large-v3-turbo-q5_0.bin`.
+    pub asr: Vec<ModelOption>,
 }
 
 /// Lists files with `extension` in the same directory as `reference_path`
@@ -68,6 +75,7 @@ fn scan_sibling_files(reference_path: &str, extension: &str) -> Vec<ModelOption>
             Some(ModelOption {
                 filename,
                 path: path.to_string_lossy().into_owned(),
+                size_bytes: entry.metadata().map(|m| m.len()).unwrap_or(0),
             })
         })
         .collect();
@@ -85,5 +93,6 @@ pub async fn list_models(State(state): State<AppState>) -> Result<Json<Available
     Ok(Json(AvailableModels {
         llm: scan_sibling_files(&state.models.llm_gguf_path, "gguf"),
         embedding: scan_sibling_files(&state.models.embedding_model_path, "onnx"),
+        asr: scan_sibling_files(&state.models.whisper_model_path, "bin"),
     }))
 }

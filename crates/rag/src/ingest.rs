@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use db::DocumentChunkEntity;
-use llm::{ChatMessage, GenerationConfig, LlmEngine};
+use llm::{Backend, ChatEngine, ChatMessage, GenerationConfig};
 use serde::Deserialize;
 
 use crate::RagError;
@@ -44,7 +44,12 @@ commentary) matching exactly this schema: {\"summary\": string, \"topics\": [str
 document. \"topics\" is 2-3 short high-level theme tags. \"keywords\" is 4-8 specific key terms \
 or short phrases representative of the whole document.";
 
-async fn run_json_extraction(llm: &Arc<LlmEngine>, system_prompt: &str, input: &str) -> Result<String, RagError> {
+async fn run_json_extraction(
+    llm: &Arc<ChatEngine>,
+    backend: &Backend,
+    system_prompt: &str,
+    input: &str,
+) -> Result<String, RagError> {
     let messages = [
         ChatMessage {
             role: "system".to_string(),
@@ -56,7 +61,7 @@ async fn run_json_extraction(llm: &Arc<LlmEngine>, system_prompt: &str, input: &
         },
     ];
     let mut rx = llm
-        .generate_chat_stream(&messages, GenerationConfig::default())
+        .generate_chat_stream(backend, &messages, GenerationConfig::for_json_extraction())
         .map_err(|e| RagError::Llm(e.to_string()))?;
 
     let mut full = String::new();
@@ -70,6 +75,9 @@ async fn run_json_extraction(llm: &Arc<LlmEngine>, system_prompt: &str, input: &
 /// or trailing text the LLM adds despite being asked for JSON only. Tracks
 /// whether we're inside a string literal so braces in quoted values don't
 /// throw off the depth count.
+///
+/// Returns `None` when the object never closes — see [`salvage_json_object`]
+/// for what happens then.
 fn extract_json_object(s: &str) -> Option<&str> {
     let bytes = s.as_bytes();
     let start = s.find('{')?;
@@ -102,13 +110,140 @@ fn extract_json_object(s: &str) -> Option<&str> {
     None
 }
 
+/// Repairs a truncated JSON object by closing whatever is still open.
+///
+/// A generation that hits the token cap mid-object yields something like
+/// `{"entities": [{"text": "Jetson", "label": "ORG"}, {"text": "IN` — which
+/// `extract_json_object` rejects outright, throwing away a result that was
+/// almost entirely usable. Closing the dangling string/array/object turns a
+/// total loss into a partial success, which for *metadata* (entities, topics,
+/// keywords) is strictly better than nothing.
+///
+/// Drops a trailing incomplete element rather than trying to guess it, and
+/// gives up if there's no `{` at all.
+fn salvage_json_object(s: &str) -> Option<String> {
+    let start = s.find('{')?;
+    let mut out = String::with_capacity(s.len() - start + 8);
+    // Closers still owed, innermost last.
+    let mut stack: Vec<char> = Vec::new();
+    // Byte length of `out`, and the stack depth, at the last point where the
+    // text so far was a structurally complete prefix. Both are needed:
+    // rewinding the text without rewinding the depth would close containers
+    // that the rewind just discarded.
+    let mut safe_len = 0usize;
+    let mut safe_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    // True when the previous significant character was `:`, so the next
+    // string is an object *value* rather than a key. Truncating right after a
+    // key would leave `{"summary"` — valid-looking but unparseable.
+    let mut after_colon = false;
+
+    let mark_safe = |out: &String, stack: &Vec<char>, safe_len: &mut usize, safe_depth: &mut usize| {
+        *safe_len = out.len();
+        *safe_depth = stack.len();
+    };
+
+    for ch in s[start..].chars() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+                let is_value = stack.last() == Some(&']') || after_colon;
+                if is_value {
+                    after_colon = false;
+                    mark_safe(&out, &stack, &mut safe_len, &mut safe_depth);
+                }
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                out.push(ch);
+            }
+            '{' | '[' => {
+                stack.push(if ch == '{' { '}' } else { ']' });
+                after_colon = false;
+                out.push(ch);
+                // Deliberately *not* marked safe. An empty `{}` is valid JSON
+                // but not a valid *element* — rewinding to just after an
+                // opener once left a bare `{}` inside an entity array, which
+                // then failed to deserialize on a missing required field.
+                // Only completed values, commas and closers are safe points.
+            }
+            '}' | ']' => {
+                if stack.last() != Some(&ch) {
+                    // Mismatched closer: too malformed to trust.
+                    return None;
+                }
+                stack.pop();
+                after_colon = false;
+                out.push(ch);
+                mark_safe(&out, &stack, &mut safe_len, &mut safe_depth);
+                if stack.is_empty() {
+                    return Some(out);
+                }
+            }
+            ':' => {
+                after_colon = true;
+                out.push(ch);
+            }
+            ',' => {
+                after_colon = false;
+                out.push(ch);
+                mark_safe(&out, &stack, &mut safe_len, &mut safe_depth);
+            }
+            _ => out.push(ch),
+        }
+    }
+
+    if stack.is_empty() {
+        return None; // nothing was ever opened
+    }
+    // Rewind to the last complete prefix, drop a now-dangling comma, then
+    // close exactly the containers open at that point.
+    out.truncate(safe_len);
+    while out.ends_with(',') {
+        out.pop();
+    }
+    for closer in stack[..safe_depth.min(stack.len())].iter().rev() {
+        out.push(*closer);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Parses the model's reply into `T`, preferring a cleanly balanced object
+/// and falling back to repairing a truncated one.
+fn parse_extraction<T: for<'de> Deserialize<'de>>(raw: &str) -> Option<T> {
+    if let Some(parsed) = extract_json_object(raw).and_then(|j| serde_json::from_str(j).ok()) {
+        return Some(parsed);
+    }
+    let salvaged = salvage_json_object(raw)?;
+    match serde_json::from_str(&salvaged) {
+        Ok(parsed) => {
+            tracing::debug!("recovered metadata from a truncated JSON response");
+            Some(parsed)
+        }
+        Err(_) => None,
+    }
+}
+
 /// Extracts entities/topics/summary for a single chunk via the LLM,
 /// tolerating malformed JSON by falling back to empty metadata (a
 /// per-chunk extraction failure shouldn't fail the whole document's
 /// ingestion — the chunk's raw text and embedding are still useful for
 /// retrieval even without NER/topics).
 pub async fn extract_chunk_metadata(
-    llm: &Arc<LlmEngine>,
+    llm: &Arc<ChatEngine>,
+    backend: &Backend,
     chunk_text: &str,
     prompt_override: Option<&str>,
 ) -> ChunkExtraction {
@@ -117,11 +252,14 @@ pub async fn extract_chunk_metadata(
         .filter(|s| !s.is_empty())
         .unwrap_or(CHUNK_PROMPT);
     let truncated: String = chunk_text.chars().take(4000).collect();
-    match run_json_extraction(llm, prompt, &truncated).await {
-        Ok(raw) => match extract_json_object(&raw).and_then(|j| serde_json::from_str(j).ok()) {
+    match run_json_extraction(llm, backend, prompt, &truncated).await {
+        Ok(raw) => match parse_extraction::<ChunkExtraction>(&raw) {
             Some(extraction) => extraction,
             None => {
-                tracing::warn!(raw = %raw, "failed to parse chunk metadata JSON from LLM; using empty metadata");
+                tracing::warn!(
+                    raw = %raw.chars().take(400).collect::<String>(),
+                    "failed to parse chunk metadata JSON from LLM; using empty metadata"
+                );
                 ChunkExtraction {
                     entities: Vec::new(),
                     topics: Vec::new(),
@@ -145,16 +283,20 @@ pub async fn extract_chunk_metadata(
 /// Extracts a document-level summary/topics from the concatenation of its
 /// chunk summaries (architecture.md §6.1 step 5 — NOT the raw full text).
 pub async fn extract_document_metadata(
-    llm: &Arc<LlmEngine>,
+    llm: &Arc<ChatEngine>,
+    backend: &Backend,
     chunk_summaries: &[String],
 ) -> DocumentExtraction {
     let joined = chunk_summaries.join("\n");
     let truncated: String = joined.chars().take(6000).collect();
-    match run_json_extraction(llm, DOCUMENT_PROMPT, &truncated).await {
-        Ok(raw) => match extract_json_object(&raw).and_then(|j| serde_json::from_str(j).ok()) {
+    match run_json_extraction(llm, backend, DOCUMENT_PROMPT, &truncated).await {
+        Ok(raw) => match parse_extraction::<DocumentExtraction>(&raw) {
             Some(extraction) => extraction,
             None => {
-                tracing::warn!(raw = %raw, "failed to parse document metadata JSON from LLM; using fallback");
+                tracing::warn!(
+                    raw = %raw.chars().take(400).collect::<String>(),
+                    "failed to parse document metadata JSON from LLM; using fallback"
+                );
                 DocumentExtraction {
                     summary: chunk_summaries.first().cloned().unwrap_or_default(),
                     topics: Vec::new(),
@@ -214,6 +356,78 @@ mod tests {
         assert_eq!(parsed.entities[0].text, "Jetson");
         assert_eq!(parsed.topics, vec!["hardware".to_string()]);
         assert_eq!(parsed.summary, "about a device");
+    }
+
+    #[test]
+    fn salvage_closes_a_truncated_object() {
+        let raw = r#"{"entities": [{"text": "Jetson", "label": "ORG"}], "topics": ["hardware"#;
+        let out = salvage_json_object(raw).expect("salvageable");
+        let parsed: ChunkExtraction = serde_json::from_str(&out).expect("parses");
+        assert_eq!(parsed.entities.len(), 1);
+        assert_eq!(parsed.entities[0].text, "Jetson");
+    }
+
+    /// The exact shape observed in production before the repetition penalty
+    /// existed: a valid prefix followed by an endless repeat cut off by the
+    /// token cap. Everything before the cut should survive.
+    #[test]
+    fn salvage_recovers_the_prefix_of_a_degenerate_repetition() {
+        let mut raw = String::from(r#"{"entities": ["#);
+        for _ in 0..40 {
+            raw.push_str(r#"{"text": "INT8", "label": "MONEY"}, "#);
+        }
+        raw.push_str(r#"{"text": "INT"#); // truncated mid-token
+        let out = salvage_json_object(&raw).expect("salvageable");
+        let parsed: ChunkExtraction = serde_json::from_str(&out).expect("parses");
+        assert_eq!(parsed.entities.len(), 40, "complete entries must survive");
+    }
+
+    #[test]
+    fn salvage_drops_a_dangling_comma() {
+        let raw = r#"{"topics": ["a", "b"], "#;
+        let out = salvage_json_object(raw).expect("salvageable");
+        let parsed: ChunkExtraction = serde_json::from_str(&out).expect("parses");
+        assert_eq!(parsed.topics, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    /// Truncation inside the very first value leaves nothing complete, so
+    /// there is honestly nothing to recover — better to say so than to invent
+    /// a half-written summary.
+    #[test]
+    fn salvage_gives_up_when_nothing_is_complete_yet() {
+        assert!(salvage_json_object(r#"{"summary": "a partial sen"#).is_none());
+    }
+
+    #[test]
+    fn salvage_returns_none_without_an_object() {
+        assert!(salvage_json_object("no json here").is_none());
+        assert!(salvage_json_object("").is_none());
+    }
+
+    #[test]
+    fn salvage_rejects_mismatched_closers() {
+        assert!(salvage_json_object(r#"{"a": [1, 2}"#).is_none());
+    }
+
+    #[test]
+    fn parse_extraction_prefers_clean_json_over_salvage() {
+        let clean = r#"{"topics": ["ok"], "summary": "done"}"#;
+        let parsed: ChunkExtraction = parse_extraction(clean).expect("parses");
+        assert_eq!(parsed.summary, "done");
+    }
+
+    #[test]
+    fn parse_extraction_falls_back_to_salvage() {
+        let truncated = r#"{"topics": ["ok"], "summary": "don"#;
+        let parsed: ChunkExtraction = parse_extraction(truncated).expect("salvaged");
+        assert_eq!(parsed.topics, vec!["ok".to_string()]);
+    }
+
+    #[test]
+    fn json_extraction_config_is_bounded_and_penalized() {
+        let c = GenerationConfig::for_json_extraction();
+        assert!(c.max_tokens < GenerationConfig::default().max_tokens);
+        assert!(c.repeat_penalty > 1.0, "a penalty is what prevents the loop");
     }
 
     #[test]

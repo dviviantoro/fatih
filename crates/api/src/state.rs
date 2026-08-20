@@ -44,9 +44,17 @@ impl HandsFreeStatus {
 #[derive(Clone)]
 pub struct AppState {
     pub db: db::Db,
-    pub llm: Arc<llm::LlmEngine>,
-    pub asr: Arc<asr::AsrEngine>,
-    pub tts: Arc<tts::SharedTtsEngine>,
+    /// Dispatches each turn to the local llama.cpp engine or to OpenRouter,
+    /// per `/config`'s "LLM backend" setting. The local engine stays loaded
+    /// either way — see `llm::ChatEngine`.
+    pub llm: Arc<llm::ChatEngine>,
+    /// Dispatches transcription to the local `whisper-server` or to
+    /// OpenRouter, per `/config`'s "Speech-to-text backend". The local engine
+    /// stays running either way — see `asr::TranscriptionEngine`.
+    pub asr: Arc<asr::TranscriptionEngine>,
+    /// Dispatches synthesis to local Supertonic or OpenRouter, per
+    /// `/config`'s "Text-to-speech backend" — see `tts::SpeechEngine`.
+    pub tts: Arc<tts::SpeechEngine>,
     pub voice_styles: Arc<HashMap<String, Arc<tts::Style>>>,
     /// Broadcasts hands-free orchestrator state transitions (wake/listen/
     /// speak/...) for the `/ws/status` dashboard feed. Present even when the
@@ -84,4 +92,15 @@ pub struct AppState {
     /// hardware attached, a dev machine); `/ptt` reports that to the client
     /// instead of silently doing nothing.
     pub physical_playback: Option<Arc<audio::PlaybackQueue>>,
+    /// Background job runner for `scripts/train_wakeword.py`, backing
+    /// `/config`'s "Retrain wake-word model" button. See
+    /// `crate::wakeword_train`'s module doc comment.
+    pub wakeword_trainer: Arc<crate::wakeword_train::WakewordTrainer>,
+    /// Latest CPU/GPU/memory/thermal/power snapshot, refreshed once a second
+    /// by a background task and served to the `/monitor` page via
+    /// `/api/system`. See `crate::system_stats`.
+    pub system_monitor: crate::system_stats::SystemMonitor,
+    /// Microcontroller link, when `/config`'s MCU mode is on. `None` (the
+    /// default) means motion is simply unavailable.
+    pub mcu: Option<mcu::McuLink>,
 }

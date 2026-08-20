@@ -6,7 +6,7 @@ edition.workspace = true
 [dependencies]
 thiserror.workspace = true
 tracing.workspace = true
-ort = "2.0.0-rc.13"
+ort = { version = "2.0.0-rc.13", features = ["cuda"] }
 ndarray = "0.17"
 rand = "0.8"
 hound = "3.5"

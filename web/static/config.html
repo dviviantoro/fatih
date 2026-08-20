@@ -3,17 +3,45 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fatih — Config</title>
+<title>Robot — Config</title>
 <link rel="stylesheet" href="/style.css">
 <style>
   textarea { width: 100%; box-sizing: border-box; }
   input[type=number] { width: 6rem; }
-  .row { display: flex; align-items: center; gap: 0.7rem; margin-bottom: 0.9rem; }
+  .row { display: flex; align-items: center; gap: 0.7rem; margin-bottom: 0.9rem; flex-wrap: wrap; }
   .row output { min-width: 3rem; text-align: right; font-variant-numeric: tabular-nums; font-size: 0.85rem; color: var(--text-muted); }
   .field { margin-bottom: 0.9rem; }
   .field:last-child { margin-bottom: 0; }
-  .save-row { display: flex; align-items: center; gap: 0.85rem; position: sticky; bottom: 1rem; margin-top: 1.5rem; }
+
+  /* Tabs — the page had grown to eleven sections in one scroll. */
+  .tabs { display: flex; gap: 0.3rem; flex-wrap: wrap; margin: 0 0 1.2rem;
+          border-bottom: 1px solid var(--border); padding-bottom: 0.6rem; }
+  .tabs button { font: inherit; font-weight: 600; font-size: 0.87rem; cursor: pointer;
+                 padding: 0.42rem 0.8rem; border-radius: var(--radius-sm);
+                 border: 1px solid transparent; background: transparent; color: var(--text-muted); }
+  .tabs button:hover { background: var(--surface-2); color: var(--text); }
+  .tabs button[aria-selected="true"] { background: var(--accent-soft); color: var(--accent-soft-text); }
+  .tabpanel[hidden] { display: none; }
+
+  /* Offline/online switch, so each stage shows only the half in use. */
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm);
+         overflow: hidden; position: relative; }
+  .seg label { padding: 0.4rem 0.9rem; font-size: 0.87rem; font-weight: 600; cursor: pointer;
+               color: var(--text-muted); background: var(--surface); }
+  .seg label + input + label { border-left: 1px solid var(--border); }
+  .seg input { position: absolute; opacity: 0; pointer-events: none; }
+  .seg input:checked + label { background: var(--accent); color: var(--accent-contrast); }
+  .seg input:focus-visible + label { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+  .backend-body { margin-top: 0.9rem; padding-top: 0.9rem; border-top: 1px dashed var(--border); }
+  .warn-inline { font-size: 0.82rem; color: var(--warning-soft-text); background: var(--warning-soft);
+                 border-radius: var(--radius-sm); padding: 0.5rem 0.7rem; margin: 0 0 0.8rem; }
+
+  .save-row { display: flex; align-items: center; gap: 0.85rem; position: sticky; bottom: 0;
+              margin-top: 1.5rem; padding: 0.85rem 0; background: var(--bg);
+              border-top: 1px solid var(--border); z-index: 5; }
   #save-status { font-size: 0.85rem; color: var(--success); font-weight: 600; }
+  #dirty-status { font-size: 0.85rem; color: var(--warning-soft-text); font-weight: 600; }
   #preview-audio { display: none; }
 </style>
 </head>
@@ -26,115 +54,481 @@
     <a href="/ptt">Phone Mic</a>
     <a href="/handsfree">Hands-free</a>
     <a href="/knowledge">Knowledge</a>
+    <a href="/monitor">Monitor</a>
     <a href="/config" class="current">Config</a>
   </div>
 </nav>
-<div class="page">
+<div class="page wide">
   <h1>Config</h1>
+
+  <div class="tabs" role="tablist" id="config-tabs">
+    <button type="button" role="tab" data-tab="assistant" aria-selected="true">Assistant</button>
+    <button type="button" role="tab" data-tab="llm" aria-selected="false">Language model</button>
+    <button type="button" role="tab" data-tab="speech" aria-selected="false">Speech</button>
+    <button type="button" role="tab" data-tab="wake" aria-selected="false">Robot</button>
+    <button type="button" role="tab" data-tab="knowledge" aria-selected="false">Knowledge</button>
+  </div>
+
   <form id="config-form">
-    <fieldset>
-      <legend>System prompt</legend>
-      <textarea id="system_prompt" rows="5"></textarea>
-    </fieldset>
 
-    <fieldset>
-      <legend>Voice</legend>
-      <div class="field">
-        <label for="tts_voice">Voice</label>
-        <div class="row">
-          <select id="tts_voice"></select>
-          <button type="button" class="btn-secondary" id="preview-btn">▶ Preview</button>
+    <!-- ============================== ASSISTANT ============================== -->
+    <section class="tabpanel" data-panel="assistant">
+      <fieldset>
+        <legend>System prompt</legend>
+        <textarea id="system_prompt" rows="5"></textarea>
+      </fieldset>
+
+      <fieldset>
+        <legend>Language</legend>
+        <div class="field">
+          <label for="default_language">Default language</label>
+          <p class="hint">The language used by default for spoken replies, the wake acknowledgement
+            phrase, and typed chat &mdash; across hands-free voice, phone mic, browser voice, and the
+            <a href="/chat">Chat</a> page alike. If you clearly speak or write in one of the other two
+            languages, the reply still matches you instead.</p>
+          <select id="default_language">
+            <option value="indonesian">Bahasa Indonesia</option>
+            <option value="english">English</option>
+            <option value="arabic">Arabic (&#1575;&#1604;&#1593;&#1585;&#1576;&#1610;&#1577;)</option>
+          </select>
         </div>
-      </div>
-      <div class="field">
-        <label for="speaker_volume">Speaker volume</label>
-        <p class="hint">Gain applied to everything sent to the speaker. 1.00 = unchanged, 0.00 = mute.
-          Takes effect on the next wake, no restart needed.</p>
-        <div class="row"><input type="range" id="speaker_volume" min="0" max="1.5" step="0.05"><output id="speaker_volume_out"></output></div>
-      </div>
-      <div class="field">
-        <label for="ack_phrase">Wake acknowledgement phrase</label>
-        <p class="hint">What Fatih says the instant it wakes, before it has heard your question.
-          Synthesized once and cached, so a change here takes effect on the next wake.</p>
-        <input type="text" id="ack_phrase" maxlength="100">
-      </div>
-    </fieldset>
+      </fieldset>
 
-    <fieldset>
-      <legend>Models</legend>
-      <p class="hint">Model paths are not hot-reloadable — a change here takes effect the next
-        time <code>fatih-server</code> restarts, not immediately.</p>
-      <div class="field">
-        <label for="llm_model_path">LLM model (.gguf)</label>
-        <select id="llm_model_path"></select>
-      </div>
-      <div class="field">
-        <label for="embedding_model_path">Embedding model (.onnx)</label>
-        <select id="embedding_model_path"></select>
-      </div>
-    </fieldset>
+      <fieldset>
+        <legend>Conversation memory</legend>
+        <p class="hint">How much of the recent conversation the assistant is reminded of before it
+          answers. This is what lets it follow up ("and what about tomorrow?") instead of treating
+          every question as the first one.</p>
+        <div class="field">
+          <label for="conversation_memory_turns">Remember last N exchanges</label>
+          <p class="hint">One exchange = your question plus its answer. <strong>0 = one-shot</strong>
+            (no memory at all). Higher values remember more but make every prompt longer, which adds
+            latency. Applies to typed chat, browser voice, phone push-to-talk, and the physical
+            hands-free loop alike. Takes effect on the next turn, no restart.</p>
+          <input type="number" id="conversation_memory_turns" min="0" max="50" step="1">
+        </div>
+        <div class="field">
+          <label for="conversation_resume_minutes">Resume previous conversation within (minutes)</label>
+          <p class="hint">When a voice session starts &mdash; a browser voice or push-to-talk connect,
+            or <code>robot-server</code> coming back up &mdash; continue the most recent voice
+            conversation if it was active this recently, instead of starting blank. This is what
+            makes memory survive a phone locking its screen, which drops the connection.
+            <strong>0 = always start fresh.</strong></p>
+          <input type="number" id="conversation_resume_minutes" min="0" max="1440" step="5">
+        </div>
+      </fieldset>
+    </section>
 
-    <fieldset>
-      <legend>Hands-free behavior</legend>
-      <div class="field">
-        <label for="idle_timeout_seconds">Idle timeout (seconds)</label>
-        <p class="hint">If woken but no speech follows within this window, return to idle.</p>
-        <input type="number" id="idle_timeout_seconds" min="1" max="60">
-      </div>
-      <div class="field">
-        <label for="wake_threshold">Wake sensitivity threshold</label>
-        <p class="hint">Higher = fewer false wakes, but may require speaking more clearly.</p>
-        <div class="row"><input type="range" id="wake_threshold" min="0" max="1" step="0.01"><output id="wake_threshold_out"></output></div>
-      </div>
-      <div class="field">
-        <label for="vad_mode">Voice detection (VAD) level</label>
-        <p class="hint">How aggressively background noise is rejected while listening for the wake
-          phrase and your question. <strong>Quality</strong> (least aggressive) is most sensitive to
-          quiet or far-from-the-mic speech and is the right default for most rooms. Raise this only
-          if a noisy room is causing false wakes or your questions keep getting cut off — the more
-          aggressive levels need louder, closer-talking speech to register as speech at all.</p>
-        <select id="vad_mode">
-          <option value="quality">Quality (most sensitive, default)</option>
-          <option value="low_bitrate">Low bitrate</option>
-          <option value="aggressive">Aggressive</option>
-          <option value="very_aggressive">Very aggressive (least sensitive)</option>
+    <!-- ============================ LANGUAGE MODEL =========================== -->
+    <section class="tabpanel" data-panel="llm" hidden>
+      <fieldset>
+        <legend>Language model</legend>
+        <p class="hint">Where answers are generated &mdash; for chat, voice, and document ingestion
+          alike. Switching takes effect on the next turn, no restart.</p>
+        <div class="seg" role="radiogroup" aria-label="Language model backend">
+          <input type="radio" name="llm_backend_seg" id="llm_backend_local" value="local">
+          <label for="llm_backend_local">Offline</label>
+          <input type="radio" name="llm_backend_seg" id="llm_backend_openrouter" value="openrouter">
+          <label for="llm_backend_openrouter">Online (OpenRouter)</label>
+        </div>
+        <select id="llm_backend" hidden>
+          <option value="local">local</option>
+          <option value="openrouter">openrouter</option>
         </select>
-      </div>
-    </fieldset>
 
-    <fieldset>
-      <legend>Knowledge base (RAG)</legend>
-      <div class="field">
-        <label for="rag_document_similarity_threshold">Document match threshold</label>
-        <p class="hint">Higher = more conservative; will skip using your documents more often.
-          Real matches from this embedding model typically score 0.25&ndash;0.6, not near 1.0 &mdash;
-          values much above 0.6 will reject nearly everything.</p>
-        <div class="row"><input type="range" id="rag_document_similarity_threshold" min="0" max="1" step="0.01"><output id="rag_document_similarity_threshold_out"></output></div>
-      </div>
-      <div class="field">
-        <label for="rag_chunk_top_k">Chunks retrieved per answer</label>
-        <input type="number" id="rag_chunk_top_k" min="1" max="20">
-      </div>
-      <div class="field">
-        <label for="vocabulary_hints">Vocabulary hints</label>
-        <p class="hint">Comma-separated words the speech recognizer often mishears (names, places,
-          jargon). Every transcript is fuzzy-checked word-by-word against this list, so close
-          misheard spellings get snapped to the one you list here &mdash; e.g. entering
-          <code>Tazakka</code> corrects "tajaka", "tazaja", and similar near-misses to "Tazakka".</p>
-        <input type="text" id="vocabulary_hints" placeholder="e.g. Tazakka, Jombang">
-      </div>
-      <div class="field">
-        <label for="extraction_prompt">Document extraction prompt</label>
-        <p class="hint">System prompt used to extract entities/topics/keywords/summary from each
-          document chunk during ingestion. It must keep asking for the same JSON schema
-          (<code>entities</code>, <code>topics</code>, <code>keywords</code>, <code>summary</code>)
-          or extraction will silently fall back to empty metadata per chunk.</p>
-        <textarea id="extraction_prompt" rows="8"></textarea>
-      </div>
-    </fieldset>
+        <div class="backend-body" id="llm-local-fields">
+          <div class="field">
+            <label for="llm_model_path">Downloaded model (.gguf)</label>
+            <p class="hint">Scanned from the model directory in <code>config.toml</code>. Model paths
+              are <strong>not</strong> hot-reloadable &mdash; a change here takes effect the next time
+              <code>robot-server</code> restarts. This model is also the fallback whenever the online
+              backend is selected but unavailable.</p>
+            <select id="llm_model_path"></select>
+          </div>
+          <div class="field">
+            <label for="llm_device">Compute device</label>
+            <p class="hint">Where the offline language model runs. The GPU is far faster for generation; CPU frees GPU-side working set for the other stages. <strong>Restart required</strong> &mdash; the device is fixed
+              when the model loads. GPU falls back to CPU on its own if CUDA is unavailable.</p>
+            <select id="llm_device">
+              <option value="gpu">GPU (Ampere, shared 7.4&nbsp;GB pool)</option>
+              <option value="cpu">CPU (6 &times; Cortex-A78AE)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="backend-body" id="openrouter-fields" hidden>
+          <p class="warn-inline">Online mode sends your prompts, conversation history, and any text
+            retrieved from your uploaded documents to OpenRouter.</p>
+          <div class="field">
+            <label for="openrouter_api_key">OpenRouter API key</label>
+            <p class="hint">From <code>openrouter.ai/keys</code>. Shared with the online speech
+              settings. Stored on this robot and never sent back to the browser &mdash; the field
+              stays empty even when a key is saved. Leave it empty when saving to keep the existing
+              key.</p>
+            <div class="row">
+              <input type="password" id="openrouter_api_key" autocomplete="off"
+                     placeholder="sk-or-…" style="flex:1">
+              <button type="button" class="btn-ghost" id="clear-key-btn">Remove</button>
+            </div>
+            <p class="hint" id="key-status"></p>
+          </div>
+          <div class="field">
+            <label for="openrouter_model">Model</label>
+            <p class="hint">Pick from the list or type any OpenRouter model id.</p>
+            <div class="row">
+              <input list="openrouter-model-list" id="openrouter_model"
+                     placeholder="e.g. anthropic/claude-3.5-sonnet" style="flex:1" autocomplete="off">
+              <button type="button" class="btn-secondary" id="reload-models-btn">Reload list</button>
+            </div>
+            <datalist id="openrouter-model-list"></datalist>
+            <p class="hint" id="model-info"></p>
+          </div>
+          <div class="field">
+            <div class="row">
+              <button type="button" class="btn-secondary" id="test-openrouter-btn">Test connection</button>
+              <span id="openrouter-test-status" class="hint" style="margin:0"></span>
+            </div>
+            <p class="hint">Sends one tiny request to check the key, the model, and the network
+              before you rely on it mid-conversation.</p>
+          </div>
+        </div>
+      </fieldset>
+    </section>
+
+    <!-- ================================ SPEECH =============================== -->
+    <section class="tabpanel" data-panel="speech" hidden>
+      <fieldset>
+        <legend>Speech to text (hearing)</legend>
+        <p class="hint">Switching takes effect on the next utterance, no restart. If an online
+          request fails, that utterance is retried on the offline model so the turn isn't lost.</p>
+        <div class="seg" role="radiogroup" aria-label="Speech-to-text backend">
+          <input type="radio" name="stt_backend_seg" id="stt_backend_local" value="local">
+          <label for="stt_backend_local">Offline</label>
+          <input type="radio" name="stt_backend_seg" id="stt_backend_openrouter" value="openrouter">
+          <label for="stt_backend_openrouter">Online (OpenRouter)</label>
+        </div>
+        <select id="stt_backend" hidden>
+          <option value="local">local</option>
+          <option value="openrouter">openrouter</option>
+        </select>
+
+        <div class="backend-body" id="stt-local-fields">
+          <div class="field">
+            <label for="asr_model_path">Downloaded model (.bin)</label>
+            <p class="hint">Bigger models transcribe more accurately &mdash; especially for Indonesian
+              and Arabic &mdash; but cost RAM and add latency to every utterance. Measured on this
+              board: <code>small</code> 1134&nbsp;MB / 0.73&nbsp;s,
+              <code>large-v3-turbo-q5_0</code> 1222&nbsp;MB / 1.59&nbsp;s,
+              <code>large-v3-turbo</code> 2232&nbsp;MB / 1.89&nbsp;s (per 4.4&nbsp;s of audio &mdash;
+              see <code>RESOURCE.md</code>). Restart required.</p>
+            <select id="asr_model_path"></select>
+          </div>
+          <div class="field">
+            <label for="stt_device">Compute device</label>
+            <p class="hint">Where the offline speech-to-text engine runs. Passed to <code>whisper-server</code> as <code>--no-gpu</code> when set to CPU. <strong>Restart required</strong> &mdash; the device is fixed
+              when the model loads. GPU falls back to CPU on its own if CUDA is unavailable.</p>
+            <select id="stt_device">
+              <option value="gpu">GPU (Ampere, shared 7.4&nbsp;GB pool)</option>
+              <option value="cpu">CPU (6 &times; Cortex-A78AE)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="backend-body" id="stt-openrouter-fields" hidden>
+          <p class="warn-inline">Online mode uploads the recorded audio of everything the robot
+            hears to OpenRouter.</p>
+          <div class="field">
+            <label for="openrouter_stt_model">Transcription model</label>
+            <p class="hint">Only models that accept audio input are listed. Uses the API key from the
+              <strong>Language model</strong> tab.</p>
+            <div class="row">
+              <input list="openrouter-stt-model-list" id="openrouter_stt_model"
+                     placeholder="e.g. openai/whisper-1" style="flex:1" autocomplete="off">
+              <button type="button" class="btn-secondary" id="reload-stt-models-btn">Reload list</button>
+            </div>
+            <datalist id="openrouter-stt-model-list"></datalist>
+            <p class="hint" id="stt-model-info"></p>
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Text to speech (voice)</legend>
+        <p class="hint">Switching takes effect on the next reply, no restart. If an online request
+          fails, that sentence is spoken in the offline voice so the robot is never silent.</p>
+        <div class="seg" role="radiogroup" aria-label="Text-to-speech backend">
+          <input type="radio" name="tts_backend_seg" id="tts_backend_local" value="local">
+          <label for="tts_backend_local">Offline</label>
+          <input type="radio" name="tts_backend_seg" id="tts_backend_openrouter" value="openrouter">
+          <label for="tts_backend_openrouter">Online (OpenRouter)</label>
+        </div>
+        <select id="tts_backend" hidden>
+          <option value="local">local</option>
+          <option value="openrouter">openrouter</option>
+        </select>
+
+        <div class="backend-body" id="tts-local-fields">
+          <div class="field">
+            <label for="tts_voice">Voice (Supertonic)</label>
+            <div class="row">
+              <select id="tts_voice"></select>
+              <button type="button" class="btn-secondary" id="preview-btn">▶ Preview</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="tts_device">Compute device</label>
+            <p class="hint">Where the offline Supertonic engine runs. CPU keeps all four ONNX sessions off the GPU. <strong>Restart required</strong> &mdash; the device is fixed
+              when the model loads. GPU falls back to CPU on its own if CUDA is unavailable.</p>
+            <select id="tts_device">
+              <option value="gpu">GPU (Ampere, shared 7.4&nbsp;GB pool)</option>
+              <option value="cpu">CPU (6 &times; Cortex-A78AE)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="backend-body" id="tts-openrouter-fields" hidden>
+          <p class="warn-inline">Online mode sends the text of every spoken reply to OpenRouter.</p>
+          <div class="field">
+            <label for="openrouter_tts_model">Speech model</label>
+            <p class="hint">Models marked <em>(suggested)</em> serve OpenRouter's speech endpoint but
+              aren't in its chat catalogue, so availability depends on your account &mdash; use Test
+              voice to confirm. Uses the API key from the <strong>Language model</strong> tab.</p>
+            <select id="openrouter_tts_model"></select>
+          </div>
+          <div class="field">
+            <label for="openrouter_tts_voice">Voice</label>
+            <select id="openrouter_tts_voice"></select>
+          </div>
+          <div class="field">
+            <div class="row">
+              <button type="button" class="btn-secondary" id="test-voice-btn">▶ Test voice</button>
+              <span id="tts-test-status" class="hint" style="margin:0"></span>
+            </div>
+            <p class="hint">Synthesizes a short phrase and plays it here, so you can hear a model and
+              voice before saving them.</p>
+            <audio id="tts-test-audio" style="display:none"></audio>
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Speaker</legend>
+        <div class="field">
+          <label for="speaker_volume">Speaker volume</label>
+          <p class="hint">Gain applied to everything sent to the speaker. 1.00 = unchanged,
+            0.00 = mute. Takes effect on the next wake.</p>
+          <div class="row"><input type="range" id="speaker_volume" min="0" max="1.5" step="0.05"><output id="speaker_volume_out"></output></div>
+        </div>
+        <div class="field">
+          <label for="ack_phrase">Wake acknowledgement phrase</label>
+          <p class="hint">What the robot says the instant it wakes, before it has heard your
+            question. Synthesized once and cached, so a change takes effect on the next wake.</p>
+          <input type="text" id="ack_phrase" maxlength="100">
+        </div>
+      </fieldset>
+    </section>
+
+    <!-- =============================== WAKE WORD ============================= -->
+    <section class="tabpanel" data-panel="wake" hidden>
+      <fieldset>
+        <legend>Interaction mode</legend>
+        <div class="field">
+          <label for="robot_mode">How a turn starts</label>
+          <p class="hint"><strong>Wake word</strong> waits to be summoned before it listens for a
+            question. <strong>Natural</strong> drops that gate &mdash; anything it hears you say
+            becomes a question, so you can just talk. Natural mode only suits a quiet room the robot
+            has to itself: every utterance it picks up, including other people's conversation,
+            becomes a turn. Takes effect on the next turn, no restart.</p>
+          <select id="robot_mode">
+            <option value="wake_word">Wake word &mdash; say the wake word first</option>
+            <option value="natural">Natural &mdash; just talk, no wake word</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="barge_in_enabled">Interrupt while speaking</label>
+          <p class="hint">Say the wake word while the robot is talking to cut it off and ask
+            something else. It listens for the <em>wake word</em> specifically rather than any
+            speech, because this board has no echo cancellation &mdash; with the mic live during
+            playback, a plain loudness trigger would fire on the robot's own voice. The robot never
+            says its own wake word, so the trained detector doesn't have that problem.</p>
+          <select id="barge_in_enabled">
+            <option value="true">Enabled &mdash; the wake word interrupts</option>
+            <option value="false">Disabled &mdash; let replies finish</option>
+          </select>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Microcontroller</legend>
+        <p class="hint">Optional link to a motion/expression controller over USB or UART &mdash;
+          emotion display, mecanum wheels, and both arm joints. <strong>Restart required</strong>;
+          the port is opened once at startup. If it can't be opened the robot still starts, just
+          without motion.</p>
+        <div class="field">
+          <label for="mcu_mode">Controller</label>
+          <select id="mcu_mode">
+            <option value="off">Not attached</option>
+            <option value="serial">Attached &mdash; USB / UART serial</option>
+            <option value="simulated">Simulated &mdash; log commands, no hardware</option>
+          </select>
+        </div>
+        <div id="mcu-serial-fields" hidden>
+          <div class="field">
+            <label for="mcu_port">Serial port</label>
+            <p class="hint">Detected ports are listed; you can also type a path.</p>
+            <div class="row">
+              <input list="mcu-port-list" id="mcu_port" placeholder="/dev/ttyUSB0" style="flex:1"
+                     autocomplete="off">
+              <button type="button" class="btn-secondary" id="reload-ports-btn">Rescan</button>
+            </div>
+            <datalist id="mcu-port-list"></datalist>
+            <p class="hint" id="mcu-port-info"></p>
+          </div>
+          <div class="field">
+            <label for="mcu_baud">Baud rate</label>
+            <input type="number" id="mcu_baud" min="1200" max="1000000" step="100">
+          </div>
+        </div>
+        <div id="mcu-enabled-fields" hidden>
+          <div class="field">
+            <label for="mcu_motion_from_llm">Let the assistant move the robot</label>
+            <p class="hint">The assistant may add gestures and expressions to its replies on its own.
+              <strong>Off by default</strong> &mdash; this hands physical actuators to a language
+              model. Commands are always range-clamped and time-bounded (max
+              5&nbsp;s), and the firmware stops when each window expires, so a bad value can't run
+              away. The block never reaches the speaker.</p>
+            <select id="mcu_motion_from_llm">
+              <option value="false">No &mdash; motion only when I command it</option>
+              <option value="true">Yes &mdash; the assistant may gesture</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="row">
+              <button type="button" class="btn-secondary" id="mcu-test-btn">Test movement</button>
+              <span id="mcu-test-status" class="hint" style="margin:0"></span>
+            </div>
+            <p class="hint">Sends a short, safe sequence: happy face, a brief nudge forward, then
+              stop.</p>
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Wake word</legend>
+        <div class="field">
+          <label for="wakeword-select">Active wake word (fast detector)</label>
+          <p class="hint">The instant, always-on detector is a trained model &mdash; not free text.
+            Every phrase you've ever trained stays listed here permanently, so switching back to an
+            older one never needs retraining. Switching re-points <code>config.toml</code> at the
+            chosen model; it takes effect on the next <code>robot-server</code> restart (model paths
+            aren't hot-reloadable).</p>
+          <div class="row">
+            <select id="wakeword-select" style="flex:1"></select>
+            <button type="button" class="btn-secondary" id="activate-btn">Activate</button>
+          </div>
+          <p class="hint" id="wakeword-status-msg"></p>
+        </div>
+        <div class="field">
+          <label for="new-wake-phrase">Train a new wake word</label>
+          <p class="hint">Not in the list above? Train it: synthesizes clips with this robot's own
+            voices and trains a small classifier, entirely on-device. Takes a few minutes. Added to
+            the list above when done &mdash; not activated automatically.</p>
+          <div class="row">
+            <input type="text" id="new-wake-phrase" maxlength="50" placeholder="e.g. Roger" style="flex:1">
+            <button type="button" class="btn-secondary" id="retrain-btn">Train new wake word</button>
+          </div>
+          <div id="retrain-progress" style="display:none">
+            <div class="row">
+              <progress id="retrain-progress-bar" max="100" value="0" style="flex:1"></progress>
+              <output id="retrain-progress-pct">0%</output>
+            </div>
+            <p class="hint" id="retrain-progress-msg"></p>
+          </div>
+        </div>
+        <div class="field">
+          <label for="wake_phrase">Fuzzy backup phrase (advanced)</label>
+          <p class="hint">The slower ASR-fallback detector's target phrase, independent of the fast
+            model above &mdash; auto-set to match whenever you click Activate. Edit here only if you
+            want the fuzzy backup listening for something different, e.g. an extra alias.</p>
+          <input type="text" id="wake_phrase" maxlength="50">
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Hands-free behavior</legend>
+        <div class="field">
+          <label for="idle_timeout_seconds">Idle timeout (seconds)</label>
+          <p class="hint">If woken but no speech follows within this window, return to idle.</p>
+          <input type="number" id="idle_timeout_seconds" min="1" max="60">
+        </div>
+        <div class="field">
+          <label for="wake_threshold">Wake sensitivity</label>
+          <p class="hint">Lower = easier to trigger (and more false wakes); higher = stricter.</p>
+          <div class="row"><input type="range" id="wake_threshold" min="0" max="1" step="0.01"><output id="wake_threshold_out"></output></div>
+        </div>
+        <div class="field">
+          <label for="vad_mode">Voice detection mode</label>
+          <p class="hint">How aggressively room noise is rejected. <code>quality</code> is the most
+            sensitive and the best default for a mic that isn't right next to your mouth;
+            <code>very aggressive</code> needs loud, close-talking speech but rejects noise
+            hardest.</p>
+          <select id="vad_mode">
+            <option value="quality">Quality (most sensitive)</option>
+            <option value="low_bitrate">Low bitrate</option>
+            <option value="aggressive">Aggressive</option>
+            <option value="very_aggressive">Very aggressive (least sensitive)</option>
+          </select>
+        </div>
+      </fieldset>
+    </section>
+
+    <!-- =============================== KNOWLEDGE ============================= -->
+    <section class="tabpanel" data-panel="knowledge" hidden>
+      <fieldset>
+        <legend>Retrieval</legend>
+        <div class="field">
+          <label for="rag_document_similarity_threshold">Document match threshold</label>
+          <p class="hint">Higher = more conservative; will skip using your documents more often.
+            Real matches from this embedding model typically score 0.25&ndash;0.6, not near 1.0
+            &mdash; values much above 0.6 will reject nearly everything.</p>
+          <div class="row"><input type="range" id="rag_document_similarity_threshold" min="0" max="1" step="0.01"><output id="rag_document_similarity_threshold_out"></output></div>
+        </div>
+        <div class="field">
+          <label for="rag_chunk_top_k">Chunks retrieved per answer</label>
+          <input type="number" id="rag_chunk_top_k" min="1" max="20">
+        </div>
+        <div class="field">
+          <label for="embedding_model_path">Embedding model (.onnx)</label>
+          <p class="hint">Used to match your question against uploaded documents. Restart required.</p>
+          <select id="embedding_model_path"></select>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Transcript &amp; ingestion</legend>
+        <div class="field">
+          <label for="vocabulary_hints">Vocabulary hints</label>
+          <p class="hint">Comma-separated words the speech recognizer often mishears (names, places,
+            jargon). Every transcript is fuzzy-checked word-by-word against this list, so close
+            misheard spellings get snapped to the one you list here &mdash; e.g. entering
+            <code>Tazakka</code> corrects "tajaka", "tazaja", and similar near-misses to
+            "Tazakka".</p>
+          <input type="text" id="vocabulary_hints" placeholder="e.g. Tazakka, Jombang">
+        </div>
+        <div class="field">
+          <label for="extraction_prompt">Document extraction prompt</label>
+          <p class="hint">System prompt used to extract entities/topics/keywords/summary from each
+            document chunk during ingestion. It must keep asking for the same JSON schema
+            (<code>entities</code>, <code>topics</code>, <code>keywords</code>, <code>summary</code>)
+            or extraction will silently fall back to empty metadata per chunk.</p>
+          <textarea id="extraction_prompt" rows="8"></textarea>
+        </div>
+      </fieldset>
+    </section>
 
     <div class="save-row">
       <button type="submit" class="btn-primary">Save</button>
+      <span id="dirty-status"></span>
       <span id="save-status"></span>
     </div>
   </form>

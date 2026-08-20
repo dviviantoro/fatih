@@ -1,24 +1,30 @@
 //! Fuzzy matching of the spoken wake phrase against an ASR transcript.
 //!
-//! The ONNX wake-word head (`fatih_v1.onnx`) is fast and runs on every audio
+//! The ONNX wake-word head (`wakeword_v1.onnx`) is fast and runs on every audio
 //! frame, but it was trained purely on synthesized speech and does not
 //! reliably fire for every real voice or pronunciation. This module backs the
 //! second, slower-but-far-more-forgiving wake path: once the VAD has captured
 //! a complete utterance, we transcribe it and check whether it *starts with*
-//! something that sounds like "fatih" — catching "fatih", "hello fatih",
-//! "fatik", "fateh", "hey fateh", and friends, which the ONNX head alone
-//! misses.
+//! something that sounds like the target phrase (default "fatih") —
+//! catching "fatih", "hello fatih", "fatik", "fateh", "hey fateh", and
+//! friends, which the ONNX head alone misses.
+//!
+//! The target phrase is a parameter (`AppConfig.wake_phrase`, see
+//! `orchestrator::wait_for_wake`), not a constant, so `/config` can add
+//! aliases the robot also wakes to — but note this path is independent of
+//! the ONNX model's *trained* phrase, which cannot be changed without an
+//! offline retrain (CLAUDE.md). Both paths run in parallel and either firing
+//! wakes the robot, so changing this config value adds a new spoken alias
+//! rather than replacing the original.
 //!
 //! Matching is deliberately loose — raw edit distance ≤ 2, plus a phonetic
 //! skeleton comparison — because a missed wake is far more annoying than an
 //! occasional spurious one: a false wake just makes the robot say "Yes
 //! bos!" and then time out.
 
-/// The wake word, normalized. Everything is compared against this.
-const WAKE_TARGET: &str = "fatih";
-
-/// Maximum Levenshtein distance from [`WAKE_TARGET`] on the *raw* spelling.
-/// 2 on a 5-letter word accepts "fatik"/"fateh"/"fati"/"fatiha"/"fatty".
+/// Maximum Levenshtein distance from the target phrase on the *raw*
+/// spelling. 2 on a 5-letter word accepts "fatik"/"fateh"/"fati"/"fatiha"/
+/// "fatty".
 const MAX_EDIT_DISTANCE: usize = 2;
 
 /// Maximum distance on the *phonetic skeleton* (see [`phonetic_skeleton`]).
@@ -28,7 +34,9 @@ const MAX_PHONETIC_DISTANCE: usize = 1;
 
 /// Tokens shorter than this can't match, regardless of edit distance —
 /// without it, distance ≤ 2 would accept nearly any 3-letter word ("the",
-/// "fat", "it"), waking on ordinary conversation.
+/// "fat", "it"), waking on ordinary conversation. Capped at the target
+/// phrase's own length so a short custom wake phrase (e.g. a 3-letter name)
+/// isn't rejected outright for being exactly as long as itself.
 const MIN_TOKEN_LEN: usize = 4;
 
 /// Greetings that may precede the wake word ("hello fatih"). Anything else
@@ -111,40 +119,46 @@ fn phonetic_skeleton(token: &str) -> String {
             'h' => continue,
             other => other,
         };
-        if out.chars().last() != Some(mapped) {
+        if !out.ends_with(mapped) {
             out.push(mapped);
         }
     }
     out
 }
 
-/// True if `token` (already normalized) is close enough to the wake word,
-/// by raw spelling or by phonetic skeleton.
-fn is_wake_token(token: &str) -> bool {
-    if token.len() < MIN_TOKEN_LEN {
+/// True if `token` (already normalized) is close enough to `target`
+/// (already normalized), by raw spelling or by phonetic skeleton.
+fn is_wake_token(token: &str, target: &str) -> bool {
+    let min_len = MIN_TOKEN_LEN.min(target.chars().count());
+    if token.chars().count() < min_len {
         return false;
     }
-    if edit_distance(token, WAKE_TARGET) <= MAX_EDIT_DISTANCE {
+    if edit_distance(token, target) <= MAX_EDIT_DISTANCE {
         return true;
     }
     let skeleton = phonetic_skeleton(token);
-    let target = phonetic_skeleton(WAKE_TARGET);
+    let target_skeleton = phonetic_skeleton(target);
     // Guard on length as well as distance: a skeleton shorter than the
     // target's can sit within distance 1 purely by being short ("what" →
     // "wat" vs "fata"), which waking on the word "what" made very obvious.
-    if skeleton.len() < target.len() {
+    if skeleton.len() < target_skeleton.len() {
         return false;
     }
-    edit_distance(&skeleton, &target) <= MAX_PHONETIC_DISTANCE
+    edit_distance(&skeleton, &target_skeleton) <= MAX_PHONETIC_DISTANCE
 }
 
-/// Looks for the wake word near the start of `transcript`.
+/// Looks for `target` (e.g. `AppConfig.wake_phrase`, default "fatih") near
+/// the start of `transcript`.
 ///
-/// Returns `None` if the wake word isn't present, or if it appears only
-/// after real content (so "I told him the fatih robot is nice" doesn't wake
-/// — the wake word must be the address, not an aside). Everything after the
-/// wake word is returned as [`WakeMatch::remainder`].
-pub fn match_wake_phrase(transcript: &str) -> Option<WakeMatch> {
+/// Returns `None` if the phrase isn't present, or if it appears only after
+/// real content (so "I told him the fatih robot is nice" doesn't wake — the
+/// wake word must be the address, not an aside). Everything after the wake
+/// word is returned as [`WakeMatch::remainder`].
+pub fn match_wake_phrase(transcript: &str, target: &str) -> Option<WakeMatch> {
+    let target = normalize_token(target);
+    if target.is_empty() {
+        return None;
+    }
     let words: Vec<&str> = transcript.split_whitespace().collect();
 
     for (i, word) in words.iter().enumerate() {
@@ -158,9 +172,9 @@ pub fn match_wake_phrase(transcript: &str) -> Option<WakeMatch> {
         let glued = words
             .get(i + 1)
             .map(|next| format!("{norm}{}", normalize_token(next)));
-        let matched_len = if is_wake_token(&norm) {
+        let matched_len = if is_wake_token(&norm, &target) {
             Some(1)
-        } else if glued.as_deref().is_some_and(is_wake_token) {
+        } else if glued.as_deref().is_some_and(|g| is_wake_token(g, &target)) {
             Some(2)
         } else {
             None
@@ -199,7 +213,7 @@ mod tests {
     use super::*;
 
     fn remainder_of(s: &str) -> Option<String> {
-        match_wake_phrase(s).map(|m| m.remainder)
+        match_wake_phrase(s, "fatih").map(|m| m.remainder)
     }
 
     #[test]
@@ -220,7 +234,7 @@ mod tests {
             "vatih", "fatih",
         ] {
             assert!(
-                match_wake_phrase(variant).is_some(),
+                match_wake_phrase(variant, "fatih").is_some(),
                 "expected {variant} to be accepted as the wake word"
             );
         }
@@ -281,5 +295,34 @@ mod tests {
     fn short_tokens_never_match() {
         assert_eq!(remainder_of("fat"), None);
         assert_eq!(remainder_of("it"), None);
+    }
+
+    #[test]
+    fn custom_target_phrase_is_used_instead_of_fatih() {
+        // A dynamically configured wake_phrase replaces the target entirely
+        // for this matcher — "fatih" itself should no longer match once a
+        // different phrase is configured, and the new phrase (plus its own
+        // near-misses) should.
+        assert_eq!(match_wake_phrase("fatih", "robby"), None);
+        assert_eq!(
+            match_wake_phrase("robby", "robby").map(|m| m.remainder),
+            Some(String::new())
+        );
+        assert_eq!(
+            match_wake_phrase("hey robi what time is it", "robby").map(|m| m.remainder),
+            Some("what time is it".to_string())
+        );
+    }
+
+    #[test]
+    fn short_custom_target_phrase_still_matches_exactly() {
+        // MIN_TOKEN_LEN (4) would otherwise reject a token exactly as long
+        // as a short custom name like "ali" (3 letters) — it must be capped
+        // to the target's own length instead of silently never matching.
+        assert_eq!(
+            match_wake_phrase("ali", "ali").map(|m| m.remainder),
+            Some(String::new())
+        );
+        assert_eq!(match_wake_phrase("the cat sat", "ali"), None);
     }
 }

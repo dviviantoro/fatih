@@ -1,5 +1,6 @@
 mod chunker;
 mod config;
+pub mod openrouter;
 mod text;
 mod voice_style;
 
@@ -7,15 +8,40 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use ndarray::{Array, Array3};
+use ort::session::builder::SessionBuilder;
 use ort::session::Session;
 use ort::value::Value;
 use rand::thread_rng;
 use rand_distr::{Distribution, Normal};
 
 pub use chunker::SentenceChunker;
+pub use openrouter::{OpenRouterTts, Synthesized, OPENAI_COMPATIBLE_VOICES, SUGGESTED_TTS_MODELS};
 pub use config::Config;
 pub use text::{is_valid_lang, AVAILABLE_LANGS};
 pub use voice_style::{load_voice_style, Style};
+
+/// Prefers the CUDA execution provider (GPU) for this session, falling back
+/// to CPU automatically for anything CUDA doesn't support. Deliberately
+/// non-fatal: this crate should keep working (just slower) on a machine
+/// without the CUDA-enabled ONNX Runtime build this Jetson deployment uses.
+/// True when this process must keep ONNX on the CPU regardless of the
+/// per-stage setting — `run.sh`'s `cpu` onnx-mode argument. Kept as an
+/// override so the existing launcher flag still wins over stored config.
+fn onnx_cpu_forced() -> bool {
+    std::env::var_os("ROBOT_ONNX_CPU_ONLY").is_some()
+}
+
+fn prefer_cuda(builder: SessionBuilder) -> SessionBuilder {
+    if onnx_cpu_forced() {
+        return builder;
+    }
+    builder
+        .with_execution_providers([ort::ep::CUDA::default().build()])
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e.message(), "CUDA execution provider unavailable, using CPU");
+            e.recover()
+        })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum TtsError {
@@ -31,6 +57,69 @@ pub enum TtsError {
     InvalidLanguage(String),
     #[error("inference error: {0}")]
     Inference(String),
+    /// A failure from the optional cloud backend. Distinct from
+    /// [`Self::Inference`] so a network/API problem isn't reported as a local
+    /// ONNX fault.
+    #[error("{0}")]
+    Cloud(String),
+}
+
+/// Which engine synthesizes speech.
+///
+/// `Local` (Supertonic on this device) is the default and the only one that
+/// needs no network. Selecting the cloud backend sends reply text off the
+/// device — see [`crate::openrouter`].
+#[derive(Debug, Clone)]
+pub enum Backend {
+    Local,
+    OpenRouter {
+        api_key: String,
+        model: String,
+        voice: String,
+    },
+}
+
+impl Backend {
+    /// Resolves stored `/config` values, falling back to `Local` (with a
+    /// warning) when the cloud backend is selected but not fully configured —
+    /// a half-configured setup should leave the robot able to speak.
+    pub fn from_config(kind: &str, api_key: &str, model: &str, voice: &str) -> Self {
+        if !kind.eq_ignore_ascii_case("openrouter") {
+            return Backend::Local;
+        }
+        if api_key.trim().is_empty() || model.trim().is_empty() {
+            tracing::warn!(
+                has_key = !api_key.trim().is_empty(),
+                has_model = !model.trim().is_empty(),
+                "tts_backend is set to openrouter but the API key or model is missing — \
+                 falling back to local speech. Fix this in /config."
+            );
+            return Backend::Local;
+        }
+        Backend::OpenRouter {
+            api_key: api_key.to_string(),
+            model: model.to_string(),
+            // Providers reject an empty voice; "alloy" is the OpenAI-
+            // compatible default.
+            voice: if voice.trim().is_empty() {
+                "alloy".to_string()
+            } else {
+                voice.to_string()
+            },
+        }
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        matches!(self, Backend::OpenRouter { .. })
+    }
+
+    /// Short label for logs; never includes the key.
+    pub fn label(&self) -> String {
+        match self {
+            Backend::Local => "local".to_string(),
+            Backend::OpenRouter { model, voice, .. } => format!("openrouter:{model}/{voice}"),
+        }
+    }
 }
 
 pub struct TtsEngine {
@@ -44,7 +133,23 @@ pub struct TtsEngine {
 }
 
 impl TtsEngine {
+    /// Loads with the CUDA execution provider (falling back to CPU if it's
+    /// unavailable), matching the historical behaviour.
     pub fn load(onnx_dir: &Path) -> Result<Self, TtsError> {
+        Self::load_on(onnx_dir, true)
+    }
+
+    /// Loads on an explicit device. `use_gpu = false` keeps every session on
+    /// the CPU execution provider — `/config`'s "Compute device" for
+    /// text-to-speech. `ROBOT_ONNX_CPU_ONLY` still forces CPU either way.
+    pub fn load_on(onnx_dir: &Path, use_gpu: bool) -> Result<Self, TtsError> {
+        let prefer_cuda = |b: SessionBuilder| -> SessionBuilder {
+            if use_gpu {
+                prefer_cuda(b)
+            } else {
+                b
+            }
+        };
         let cfgs_path = onnx_dir.join("tts.json");
         let cfgs_raw = std::fs::read_to_string(&cfgs_path)
             .map_err(|e| TtsError::ConfigLoad(e.to_string()))?;
@@ -53,22 +158,26 @@ impl TtsEngine {
 
         let text_processor = text::UnicodeProcessor::load(&onnx_dir.join("unicode_indexer.json"))?;
 
-        let dp_session = Session::builder()
-            .map_err(|e| TtsError::ModelLoad(e.to_string()))?
-            .commit_from_file(onnx_dir.join("duration_predictor.onnx"))
-            .map_err(|e| TtsError::ModelLoad(e.to_string()))?;
-        let text_enc_session = Session::builder()
-            .map_err(|e| TtsError::ModelLoad(e.to_string()))?
-            .commit_from_file(onnx_dir.join("text_encoder.onnx"))
-            .map_err(|e| TtsError::ModelLoad(e.to_string()))?;
-        let vector_est_session = Session::builder()
-            .map_err(|e| TtsError::ModelLoad(e.to_string()))?
-            .commit_from_file(onnx_dir.join("vector_estimator.onnx"))
-            .map_err(|e| TtsError::ModelLoad(e.to_string()))?;
-        let vocoder_session = Session::builder()
-            .map_err(|e| TtsError::ModelLoad(e.to_string()))?
-            .commit_from_file(onnx_dir.join("vocoder.onnx"))
-            .map_err(|e| TtsError::ModelLoad(e.to_string()))?;
+        let dp_session = prefer_cuda(
+            Session::builder().map_err(|e| TtsError::ModelLoad(e.to_string()))?,
+        )
+        .commit_from_file(onnx_dir.join("duration_predictor.onnx"))
+        .map_err(|e| TtsError::ModelLoad(e.to_string()))?;
+        let text_enc_session = prefer_cuda(
+            Session::builder().map_err(|e| TtsError::ModelLoad(e.to_string()))?,
+        )
+        .commit_from_file(onnx_dir.join("text_encoder.onnx"))
+        .map_err(|e| TtsError::ModelLoad(e.to_string()))?;
+        let vector_est_session = prefer_cuda(
+            Session::builder().map_err(|e| TtsError::ModelLoad(e.to_string()))?,
+        )
+        .commit_from_file(onnx_dir.join("vector_estimator.onnx"))
+        .map_err(|e| TtsError::ModelLoad(e.to_string()))?;
+        let vocoder_session = prefer_cuda(
+            Session::builder().map_err(|e| TtsError::ModelLoad(e.to_string()))?,
+        )
+        .commit_from_file(onnx_dir.join("vocoder.onnx"))
+        .map_err(|e| TtsError::ModelLoad(e.to_string()))?;
 
         let sample_rate = cfgs.ae.sample_rate;
 
@@ -246,6 +355,93 @@ impl SharedTtsEngine {
         })
         .await
         .map_err(|e| TtsError::Inference(e.to_string()))?
+    }
+}
+
+/// Dispatches synthesis to the local Supertonic engine or to OpenRouter, per
+/// `/config`'s "Text-to-speech backend".
+///
+/// Returns [`Synthesized`] rather than a bare `Vec<f32>` because the sample
+/// rate is no longer a constant of the engine: Supertonic emits 44.1 kHz,
+/// cloud providers commonly 24 kHz. Handing the playback queue a rate that
+/// doesn't match its samples is what makes speech come out chipmunked, so
+/// the rate travels *with* the audio instead of being read from a field.
+pub struct SpeechEngine {
+    local: Arc<SharedTtsEngine>,
+    cloud: OpenRouterTts,
+}
+
+impl SpeechEngine {
+    pub fn new(local: Arc<SharedTtsEngine>) -> Self {
+        Self {
+            local,
+            cloud: OpenRouterTts::new(),
+        }
+    }
+
+    pub fn local(&self) -> &Arc<SharedTtsEngine> {
+        &self.local
+    }
+
+    pub fn openrouter(&self) -> &OpenRouterTts {
+        &self.cloud
+    }
+
+    /// The local engine's native rate, for callers that still need a rate
+    /// without synthesizing (e.g. encoding a WAV header for a preview).
+    pub fn local_sample_rate(&self) -> u32 {
+        self.local.sample_rate as u32
+    }
+
+    /// Synthesizes one chunk of text with the selected backend.
+    ///
+    /// A cloud failure falls back to local synthesis rather than dropping the
+    /// reply — the answer already exists, and speaking it in the local voice
+    /// beats silence. Logged at `warn` so it isn't invisible.
+    pub async fn synthesize(
+        &self,
+        backend: &Backend,
+        text: String,
+        lang: String,
+        style: Arc<Style>,
+        total_step: usize,
+        speed: f32,
+    ) -> Result<Synthesized, TtsError> {
+        match backend {
+            Backend::Local => self.synthesize_local(text, lang, style, total_step, speed).await,
+            Backend::OpenRouter {
+                api_key,
+                model,
+                voice,
+            } => match self.cloud.synthesize(api_key, model, voice, &text).await {
+                Ok(out) => Ok(out),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "cloud speech failed; falling back to the local voice for this chunk"
+                    );
+                    self.synthesize_local(text, lang, style, total_step, speed).await
+                }
+            },
+        }
+    }
+
+    async fn synthesize_local(
+        &self,
+        text: String,
+        lang: String,
+        style: Arc<Style>,
+        total_step: usize,
+        speed: f32,
+    ) -> Result<Synthesized, TtsError> {
+        let samples = self
+            .local
+            .synthesize(text, lang, style, total_step, speed)
+            .await?;
+        Ok(Synthesized {
+            samples,
+            sample_rate: self.local.sample_rate as u32,
+        })
     }
 }
 

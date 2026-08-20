@@ -1,7 +1,7 @@
 //! Regression tests validating the ONNX inference pipeline: against the
 //! reference Python `openwakeword` implementation (using the shared
 //! melspectrogram/embedding assets + the `hey_jarvis` example classifier),
-//! and against our own TTS-trained `fatih_v1.onnx` custom head. Requires the
+//! and against our own TTS-trained `wakeword_v1.onnx` custom head. Requires the
 //! relevant `models/wakeword/*.onnx` files to be present, so these are
 //! `#[ignore]`d by default (per this repo's convention for tests needing
 //! real model files — see CLAUDE.md's "Testing expectations").
@@ -11,7 +11,7 @@
 //! ~3e-5 (float rounding only) — see the session that added this file for
 //! the comparison script.
 //!
-//! `fatih_v1.onnx` was trained entirely from our own Supertonic-TTS-
+//! `wakeword_v1.onnx` was trained entirely from our own Supertonic-TTS-
 //! synthesized audio (no real recordings) — see the session history for the
 //! training script. On held-out (unseen during training) voices/languages it
 //! separates cleanly (positives >0.998, unrelated speech/other-wake-phrase
@@ -74,24 +74,24 @@ fn does_not_false_positive_on_unrelated_speech() {
 
 #[test]
 #[ignore]
-fn fatih_head_detects_held_out_voice() {
-    let mut engine = load_engine_with_classifier("fatih_v1.onnx");
+fn wakeword_head_detects_held_out_voice() {
+    let mut engine = load_engine_with_classifier("wakeword_v1.onnx");
     let score = run_max_score(&mut engine, "tests/fixtures/fatih_heldout_positive.wav");
     assert!(score > 0.9, "expected a strong detection, got {score}");
 }
 
 #[test]
 #[ignore]
-fn fatih_head_does_not_false_positive_on_unrelated_speech() {
-    let mut engine = load_engine_with_classifier("fatih_v1.onnx");
+fn wakeword_head_does_not_false_positive_on_unrelated_speech() {
+    let mut engine = load_engine_with_classifier("wakeword_v1.onnx");
     let score = run_max_score(&mut engine, "tests/fixtures/jfk_negative.wav");
     assert!(score < 0.1, "expected no detection, got {score}");
 }
 
 #[test]
 #[ignore]
-fn fatih_head_does_not_false_positive_on_fatima() {
-    let mut engine = load_engine_with_classifier("fatih_v1.onnx");
+fn wakeword_head_does_not_false_positive_on_fatima() {
+    let mut engine = load_engine_with_classifier("wakeword_v1.onnx");
     let score = run_max_score(&mut engine, "tests/fixtures/fatih_adversarial_fatima.wav");
     assert!(score < 0.1, "expected no detection, got {score}");
 }

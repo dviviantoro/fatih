@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fatih — Voice</title>
+<title>Robot — Voice</title>
 <link rel="stylesheet" href="/style.css">
 <style>
   .hero { text-align: center; padding: 1.5rem 0; }
@@ -32,12 +32,12 @@
     display: flex; flex-direction: column; gap: 0.6rem;
   }
   #conversation:empty::before {
-    content: "Say \"fatih\" to start — what you say and what Fatih replies will appear here.";
+    content: "Say \"fatih\" to start — what you say and what the robot replies will appear here.";
     color: var(--text-faint); font-size: 0.85rem;
   }
   .turn { padding: 0.6rem 0.9rem; border-radius: var(--radius-sm); font-size: 0.9rem; line-height: 1.4; }
   .turn.you { background: var(--surface-2); border: 1px solid var(--border); }
-  .turn.fatih { background: var(--accent-soft); }
+  .turn.assistant { background: var(--accent-soft); }
   .turn .who { font-weight: 700; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.7; display: block; margin-bottom: 0.2rem; }
 </style>
 </head>
@@ -50,6 +50,7 @@
     <a href="/ptt">Phone Mic</a>
     <a href="/handsfree">Hands-free</a>
     <a href="/knowledge">Knowledge</a>
+    <a href="/monitor">Monitor</a>
     <a href="/config">Config</a>
   </div>
 </nav>

@@ -54,19 +54,32 @@ pub(crate) async fn build_chat_messages(
 
     let system = ChatMessage {
         role: "system".to_string(),
-        content: config.system_prompt,
+        content: format!(
+            "{}{}",
+            config.system_prompt,
+            db::language_directive(&config.default_language)
+        ),
     };
-    let mut history_messages: Vec<ChatMessage> = history
-        .iter()
-        .map(|m| ChatMessage {
-            role: m.role.as_str().to_string(),
-            content: m.text.clone(),
-        })
-        .collect();
+    let mut history_messages: Vec<ChatMessage> =
+        db::history_window(&history, config.conversation_memory_turns)
+            .iter()
+            .map(|m| ChatMessage {
+                role: m.role.as_str().to_string(),
+                content: m.text.clone(),
+            })
+            .collect();
     let mut rag_chunk_budget = rag_context.sources.len();
     let mut user_content = user_message.to_string();
 
-    let budget = state.llm.n_ctx() as i32 - max_tokens;
+    // Which engine answers this turn also decides how the prompt is
+    // measured: the local model counts exactly with its own tokenizer, a
+    // cloud model is estimated (see `llm::ChatEngine::count_prompt_tokens`).
+    let backend = llm::Backend::from_config(
+        &config.llm_backend,
+        &config.openrouter_api_key,
+        &config.openrouter_model,
+    );
+    let budget = state.llm.prompt_budget(&backend, max_tokens);
 
     loop {
         let mut candidate = Vec::with_capacity(history_messages.len() + 3);
@@ -83,13 +96,13 @@ pub(crate) async fn build_chat_messages(
             content: user_content.clone(),
         });
 
-        let prompt = state.llm.format_chat_prompt(&candidate)?;
-        let n_tokens = state.llm.count_tokens(&prompt)? as i32;
+        let n_tokens = state.llm.count_prompt_tokens(&backend, &candidate)?;
         tracing::debug!(
             n_tokens,
             budget,
             history_len = history_messages.len(),
             rag_chunk_budget,
+            backend = %backend.label(),
             "build_chat_messages fit check"
         );
         if n_tokens <= budget {
@@ -112,6 +125,18 @@ pub(crate) async fn build_chat_messages(
             return Ok(candidate);
         }
     }
+}
+
+/// The engine that should answer right now, per `/config`'s "LLM backend"
+/// setting. Resolved per turn rather than cached so switching between the
+/// local model and OpenRouter takes effect immediately, with no restart.
+pub(crate) async fn current_backend(state: &AppState) -> Result<llm::Backend, ApiError> {
+    let config = state.db.get_config().await?;
+    Ok(llm::Backend::from_config(
+        &config.llm_backend,
+        &config.openrouter_api_key,
+        &config.openrouter_model,
+    ))
 }
 
 /// Runs the RAG router + retrieval (architecture.md §6.2) for `query`,
@@ -198,7 +223,10 @@ pub async fn send_message(
         )
         .await?;
 
-    let mut rx = state.llm.generate_chat_stream(&chat_messages, gen_config)?;
+    let backend = current_backend(&state).await?;
+    let mut rx = state
+        .llm
+        .generate_chat_stream(&backend, &chat_messages, gen_config)?;
 
     let mut full_text = String::new();
     while let Some(chunk) = rx.recv().await {

@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use ndarray::{s, Array2, Array4, Axis};
+use ort::session::builder::SessionBuilder;
 use ort::session::{Session, SessionInputValue};
 use ort::value::{Tensor, ValueType};
 use rand::Rng;
@@ -21,6 +22,25 @@ pub enum WakewordError {
     ModelLoad(String),
     #[error("inference error: {0}")]
     Inference(String),
+}
+
+/// Prefers the CUDA execution provider (GPU) for this session, falling back
+/// to CPU automatically for anything CUDA doesn't support. Deliberately
+/// non-fatal: this crate should keep working (just slower) on a machine
+/// without the CUDA-enabled ONNX Runtime build this Jetson deployment uses.
+fn prefer_cuda(builder: SessionBuilder) -> SessionBuilder {
+    // Set by `run.sh`'s `cpu` onnx-mode argument, for comparing against the
+    // GPU path or as a fallback if the CUDA build ever misbehaves — see
+    // CLAUDE.md's GPU acceleration section.
+    if std::env::var_os("ROBOT_ONNX_CPU_ONLY").is_some() {
+        return builder;
+    }
+    builder
+        .with_execution_providers([ort::ep::CUDA::default().build()])
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e.message(), "CUDA execution provider unavailable, using CPU");
+            e.recover()
+        })
 }
 
 /// Raw audio chunk size openWakeWord's melspectrogram model is tuned for
@@ -66,18 +86,21 @@ impl WakewordEngine {
         embedding_path: &Path,
         classifier_path: &Path,
     ) -> Result<Self, WakewordError> {
-        let melspec_session = Session::builder()
-            .map_err(|e| WakewordError::ModelLoad(e.to_string()))?
-            .commit_from_file(melspec_path)
-            .map_err(|e| WakewordError::ModelLoad(e.to_string()))?;
-        let embedding_session = Session::builder()
-            .map_err(|e| WakewordError::ModelLoad(e.to_string()))?
-            .commit_from_file(embedding_path)
-            .map_err(|e| WakewordError::ModelLoad(e.to_string()))?;
-        let classifier_session = Session::builder()
-            .map_err(|e| WakewordError::ModelLoad(e.to_string()))?
-            .commit_from_file(classifier_path)
-            .map_err(|e| WakewordError::ModelLoad(e.to_string()))?;
+        let melspec_session = prefer_cuda(
+            Session::builder().map_err(|e| WakewordError::ModelLoad(e.to_string()))?,
+        )
+        .commit_from_file(melspec_path)
+        .map_err(|e| WakewordError::ModelLoad(e.to_string()))?;
+        let embedding_session = prefer_cuda(
+            Session::builder().map_err(|e| WakewordError::ModelLoad(e.to_string()))?,
+        )
+        .commit_from_file(embedding_path)
+        .map_err(|e| WakewordError::ModelLoad(e.to_string()))?;
+        let classifier_session = prefer_cuda(
+            Session::builder().map_err(|e| WakewordError::ModelLoad(e.to_string()))?,
+        )
+        .commit_from_file(classifier_path)
+        .map_err(|e| WakewordError::ModelLoad(e.to_string()))?;
 
         let classifier_input = &classifier_session.inputs()[0];
         let classifier_input_name = classifier_input.name().to_string();
@@ -175,7 +198,7 @@ impl WakewordEngine {
             self.buffer_raw(&x);
         }
 
-        if self.accumulated_samples >= CHUNK_SAMPLES && self.accumulated_samples % CHUNK_SAMPLES == 0
+        if self.accumulated_samples >= CHUNK_SAMPLES && self.accumulated_samples.is_multiple_of(CHUNK_SAMPLES)
         {
             self.streaming_melspectrogram(self.accumulated_samples)?;
 

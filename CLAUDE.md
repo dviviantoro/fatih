@@ -6,10 +6,13 @@ Read this first, then `PRD.md`, `architecture.md`, `ui_architecture.md`,
 
 ## Project in one line
 
-A fully offline, Rust-native voice assistant robot ("Fatih") running on a
+A fully offline, Rust-native voice assistant robot platform running on a
 Jetson Orin Nano Super (67 TOPS): wake-word detection → speech-to-text →
 RAG-augmented LLM reasoning → streamed text-to-speech, plus a local web UI
-for chat, hands-free voice, document ingestion, and configuration.
+for chat, hands-free voice, document ingestion, and configuration. General
+robot platform, not tied to a single persona/branding — the assistant's
+name, system prompt, and default language are all configured via `/config`,
+not hardcoded.
 
 ## Hard constraints — do not violate
 
@@ -17,8 +20,16 @@ for chat, hands-free voice, document ingestion, and configuration.
    web server) are Rust binaries/crates. Python is allowed only as an
    offline, one-time tool (e.g. training a custom openWakeWord model) —
    never as a runtime dependency.
-2. **Fully offline at runtime.** No cloud API calls for ASR, LLM, TTS, or
-   embeddings. Everything must run locally on the Jetson.
+2. **Offline by default at runtime.** ASR, TTS, embeddings, and the wake word
+   are local-only, with no cloud path at all — do not add one. Everything
+   must be able to run with no network.
+   *One deliberate exception, added later:* the **LLM** may optionally be
+   served by OpenRouter, selected per deployment via `/config`'s "LLM
+   backend" setting (`app_config.llm_backend`, default `local`). It is
+   opt-in, falls back to the local model when not fully configured, and is
+   the only outbound call in the project — see `crates/llm/src/openrouter.rs`
+   and README's "LLM backend" section. Treat "fully offline" as still true
+   for every other stage, and as the default posture for the LLM too.
 3. **Existing binaries to reuse, not replace:**
    - `llama.cpp` already built at `/home/nvidia/Project/llama.cpp`
    - `whisper.cpp` already built at `/home/nvidia/Project/whisper.cpp`
@@ -27,8 +38,34 @@ for chat, hands-free voice, document ingestion, and configuration.
    version — try bindings first.
 4. **TTS engine is Supertonic** (ONNX-based, ~66–99M params). Run it via the
    `ort` crate (ONNX Runtime), not a Python subprocess.
-5. **Wake word is openWakeWord**, custom-trained on the phrase **"fatih"**.
-   Training is offline/Python (one-time). Runtime inference is Rust + `ort`.
+5. **Wake word is openWakeWord**, currently custom-trained on the phrase
+   **"Roger"** (`models/wakeword/wakeword_roger.onnx`, active via
+   `config.toml`'s `wakeword_classifier_filename`) — this is this
+   deployment's chosen wake phrase, not the platform's name; a different
+   deployment can train a different phrase. The original "fatih" head
+   (`wakeword_v1.onnx`) is kept on disk, not deleted, so switching back
+   never needs retraining. Every phrase is baked into its own ONNX model's
+   weights, so *creating* a new one means training — offline/Python,
+   one-time, but *not* a config change and *not* new voice recordings:
+   `scripts/train_wakeword.py` synthesizes its own training audio with this
+   project's own TTS, so it's fully self-service — either run it directly
+   (`scripts/.venv/bin/python scripts/train_wakeword.py "NewPhrase"`) or
+   use `/config`'s "Wake word" section, which has two parts: "Active wake
+   word" (a dropdown of every model ever trained here, `GET
+   /api/wakeword/models`, with an "Activate" button that stages
+   `config.toml` + restarts required) and "Train a new wake word" (runs
+   the script as a background job with a live progress bar, adding the
+   result to the dropdown — not activating it automatically). Any produced
+   `.onnx` needs an explicit Activate + a `robot-server` restart to take
+   effect — model paths aren't hot-reloadable.
+   Separately, `AppConfig.wake_phrase` (`/config`'s "Fuzzy backup phrase"
+   field, auto-synced on Activate) independently drives the *slower* fuzzy
+   ASR-backup matcher in
+   `orchestrator::wake_phrase` — it defaults to matching whatever the
+   loaded model was trained on, but changing it alone (without retraining)
+   only adds a spoken alias via that slower path; the fast ONNX head still
+   requires the actual retrain to recognize a new phrase. Runtime inference
+   is Rust + `ort`.
 6. **Streaming is mandatory, not optional.** LLM tokens must be chunked on
    sentence boundaries and handed to TTS incrementally — never wait for full
    generation before starting synthesis. See `architecture.md` §Pipelining.
@@ -55,7 +92,7 @@ for chat, hands-free voice, document ingestion, and configuration.
 ## Repo layout (target)
 
 ```
-fatih/
+robot/
 ├── Cargo.toml                # workspace root
 ├── crates/
 │   ├── wakeword/              # openWakeWord ONNX inference
@@ -71,7 +108,8 @@ fatih/
 ├── web/                       # htmx templates, static assets
 ├── models/                    # gguf / onnx model files (gitignored)
 ├── data/                      # sqlite db, uploaded docs (gitignored)
-├── scripts/                   # one-time Python: wake word training
+├── scripts/                   # one-time Python: wake word training;
+│                               # one-time bash: CUDA ONNX Runtime build
 └── docs/                      # this file and its siblings
 ```
 
@@ -96,11 +134,95 @@ fatih/
 
 ```
 cargo build --release
-cargo run --release --bin fatih-server
+cargo run --release --bin robot-server
 ```
 
 Model paths, DB path, and ports are read from `config.toml` at repo root
 (created from `config.example.toml` on first run).
+
+### GPU acceleration for TTS / RAG embeddings / wake word
+
+The `ort` crate (used by `tts`, `rag`, `wakeword`) auto-downloads a prebuilt
+ONNX Runtime, but that download service has **no CUDA build for
+aarch64-unknown-linux-gnu at all** — only a CPU-only one, for any `ort`
+version. Left alone, TTS/embedding/wake-word inference silently runs on
+CPU while the GPU sits idle (visible in `jtop`/`tegrastats` as flat 0%
+`GR3D_FREQ` during those stages) — llama.cpp (LLM) and whisper.cpp (ASR)
+are unaffected; they're genuinely CUDA-accelerated already via their own
+build flags.
+
+Fixed by building ONNX Runtime with CUDA from source and pointing `ort` at
+it instead of letting it download:
+
+```
+./scripts/build_onnxruntime_gpu.sh    # one-time, ~1-3h on Orin Nano
+```
+
+This clones ONNX Runtime `v1.28.0` (the exact version `ort`'s Rust bindings
+in this workspace target), applies
+`scripts/onnxruntime-jetson-cuda13.patch` (works around two genuine
+upstream CMake/source bugs in the `--disable_contrib_ops` + CUDA
+combination — see the patch file and the script's header comment for the
+full story), builds it, and installs the resulting `.so`s to
+`/usr/local/lib`. `../.cargo/config.toml`'s `ORT_LIB_LOCATION` /
+`ORT_PREFER_DYNAMIC_LINK` env vars point `cargo build` at that install —
+after running the script once, a normal `cargo build --release --workspace`
+picks it up with no further steps. Contrib ops (Microsoft-specific ONNX
+operator extensions) are deliberately left out of this build; our models
+only need standard ONNX ops.
+
+Each `ort::Session::builder()` call in `tts`/`rag`/`wakeword` requests the
+CUDA execution provider and falls back to CPU (with a `tracing::warn!`, not
+a panic) if it's ever unavailable — so this is a pure performance
+optimization, not a hard runtime requirement; the project still runs
+(just slower) without it.
+
+### Memory footprint and safety
+
+This board has **7.4GB of unified RAM**, shared between CPU and GPU and
+across every model `robot-server` loads. It has been observed hitting the
+kernel OOM killer for real — `robot-server` killed mid-run with zero
+application-level log line, only visible via `dmesg`/`journalctl -k`.
+Approximate resident footprint per component, at steady state:
+
+| Component | Footprint | Loaded |
+|---|---|---|
+| LLM (`llama-cpp-2`, `n_gpu_layers=999`, `n_ctx=4096`) | ~2.5GB | eagerly, at startup |
+| ASR (`whisper-server` subprocess, `small.bin`) | ~1GB | eagerly, at startup |
+| TTS (Supertonic, 4 ONNX sessions) | ~0.5GB | eagerly, at startup |
+| Wake word (3 small ONNX sessions) | negligible | eagerly, when the hands-free loop starts |
+| RAG embeddings (`rag::SharedEmbeddingEngine`) | ~0.5-0.7GB | **lazily**, on first knowledge-base query or document upload |
+
+The RAG embedding model is deliberately *not* loaded at startup — see
+`SharedEmbeddingEngine`'s doc comment in `crates/rag/src/lib.rs`. Plain
+conversation with no documents ingested never pays for it; the first
+query that actually needs retrieval pays a one-time load cost, then it
+stays resident for the rest of the process's life.
+
+`robot-server`'s `main()` also fails fast at startup (same pattern as the
+port-already-in-use check right above it in the code) if available
+RAM+swap is already below ~3GB — see `check_available_memory` — rather
+than proceeding into model loading and risking a silent OOM-kill partway
+through. This is a floor, not a guarantee: memory pressure can still rise
+after startup succeeds.
+
+Two things that make the difference between "runs fine" and "OOM-killed"
+on this specific board:
+
+1. **Never run `cargo build`/`cargo check` at the same time as a running
+   `robot-server`.** This is the single most common cause of an actual OOM
+   kill here — `rustc`/`nvcc` compiling `llama-cpp-sys-2`'s CUDA kernels is
+   memory-hungry on its own, and doing that concurrently with an already-
+   loaded ~4GB `robot-server` process reliably exceeds 7.4GB. Stop the
+   server first: `pkill -x robot-server`.
+2. **Keep swap headroom generous.** The stock Jetson image ships a 2GB
+   swapfile, which is not enough margin for this workload — a real OOM
+   kill was reproduced with it. A second, larger swapfile
+   (`/swapfile2`, 12GB, registered in `/etc/fstab` alongside the original
+   `/swapfile`) provides the extra margin; `swapon --show` should list
+   both. Swap is a safety net against a hard crash, not a performance
+   target — actual model working sets should fit in RAM, not swap, for
+   good latency.
 
 ## Testing expectations
 

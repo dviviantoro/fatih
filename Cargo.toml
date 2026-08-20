@@ -10,6 +10,7 @@ members = [
     "crates/audio",
     "crates/orchestrator",
     "crates/db",
+    "crates/mcu",
     "crates/api",
 ]
 
@@ -35,6 +36,7 @@ tts = { path = "crates/tts" }
 rag = { path = "crates/rag" }
 audio = { path = "crates/audio" }
 orchestrator = { path = "crates/orchestrator" }
+mcu = { path = "crates/mcu" }
 
 [profile.release]
 lto = true

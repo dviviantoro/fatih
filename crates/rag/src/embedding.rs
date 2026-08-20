@@ -1,11 +1,58 @@
 use std::path::Path;
 
 use ndarray::Array2;
+use ort::session::builder::SessionBuilder;
 use ort::session::Session;
 use ort::value::Tensor;
 use tokenizers::Tokenizer;
 
 use crate::RagError;
+
+/// Prefers the CUDA execution provider (GPU) for this session, falling back
+/// to CPU automatically for anything CUDA doesn't support. Deliberately
+/// non-fatal: this crate should keep working (just slower) on a machine
+/// without the CUDA-enabled ONNX Runtime build this Jetson deployment uses.
+fn prefer_cuda(builder: SessionBuilder) -> SessionBuilder {
+    // Set by `run.sh`'s `cpu` onnx-mode argument, for comparing against the
+    // GPU path or as a fallback if the CUDA build ever misbehaves — see
+    // CLAUDE.md's GPU acceleration section.
+    if std::env::var_os("ROBOT_ONNX_CPU_ONLY").is_some() {
+        return builder;
+    }
+    builder
+        .with_execution_providers([ort::ep::CUDA::default().build()])
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e.message(), "CUDA execution provider unavailable, using CPU");
+            e.recover()
+        })
+}
+
+/// `prefer_cuda`'s fallback only covers the CUDA execution provider being
+/// unavailable at registration time — it can't catch the CUDA allocator
+/// failing during `commit_from_file` itself (e.g. this board's 7.4GB unified
+/// RAM already exhausted by the LLM/ASR/TTS loaded ahead of this crate's
+/// lazily-loaded embedding model, see CLAUDE.md's memory footprint table).
+/// That would otherwise permanently fail document ingestion instead of the
+/// documented "just slower on CPU" degradation, so retry once on a plain
+/// CPU-only builder before giving up.
+fn load_session(model_path: &Path) -> Result<Session, RagError> {
+    let cpu_only = std::env::var_os("ROBOT_ONNX_CPU_ONLY").is_some();
+    let mut builder = prefer_cuda(Session::builder().map_err(|e| RagError::ModelLoad(e.to_string()))?);
+    match builder.commit_from_file(model_path) {
+        Ok(session) => Ok(session),
+        Err(e) if !cpu_only => {
+            tracing::warn!(
+                error = %e,
+                "GPU session load failed (likely insufficient GPU/unified memory); retrying on CPU"
+            );
+            Session::builder()
+                .map_err(|e| RagError::ModelLoad(e.to_string()))?
+                .commit_from_file(model_path)
+                .map_err(|e| RagError::ModelLoad(e.to_string()))
+        }
+        Err(e) => Err(RagError::ModelLoad(e.to_string())),
+    }
+}
 
 /// Sentence embeddings via a HuggingFace `sentence-transformers`-style ONNX
 /// export (tested with `Xenova/paraphrase-multilingual-MiniLM-L12-v2`,
@@ -21,10 +68,7 @@ pub struct EmbeddingEngine {
 
 impl EmbeddingEngine {
     pub fn load(model_path: &Path, tokenizer_path: &Path) -> Result<Self, RagError> {
-        let session = Session::builder()
-            .map_err(|e| RagError::ModelLoad(e.to_string()))?
-            .commit_from_file(model_path)
-            .map_err(|e| RagError::ModelLoad(e.to_string()))?;
+        let session = load_session(model_path)?;
         let tokenizer = Tokenizer::from_file(tokenizer_path)
             .map_err(|e| RagError::ModelLoad(format!("tokenizer load failed: {e}")))?;
         Ok(Self {

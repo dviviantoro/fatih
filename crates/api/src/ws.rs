@@ -78,7 +78,17 @@ async fn handle_chat(mut socket: WebSocket, state: AppState) {
             tracing::error!("failed to persist user message: {e}");
         }
 
-        let mut rx = match state.llm.generate_chat_stream(&chat_messages, gen_config) {
+        let backend = match crate::routes::chat::current_backend(&state).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::error!("failed to resolve the LLM backend: {e}");
+                continue;
+            }
+        };
+        let mut rx = match state
+            .llm
+            .generate_chat_stream(&backend, &chat_messages, gen_config)
+        {
             Ok(rx) => rx,
             Err(e) => {
                 tracing::error!("failed to start generation: {e}");
@@ -185,6 +195,10 @@ enum OutgoingVoiceEvent {
     /// A problem the client should show, but that doesn't close the
     /// connection (e.g. `/ptt` with no physical speaker attached).
     Error(String),
+    /// Barge-in: drop any audio the client has buffered and stop playing.
+    /// Without this the browser would keep playing a reply the server has
+    /// already abandoned.
+    Interrupt,
 }
 
 struct WsPlaybackSink {
@@ -198,6 +212,10 @@ impl orchestrator::PlaybackSink for WsPlaybackSink {
         self.tx
             .send(OutgoingVoiceEvent::AudioChunk { seq, sample_rate, samples })
             .map_err(|_| orchestrator::OrchestratorError::SessionClosed)
+    }
+    fn interrupt(&self) {
+        // A closed channel just means the session already ended.
+        let _ = self.tx.send(OutgoingVoiceEvent::Interrupt);
     }
 }
 
@@ -264,6 +282,7 @@ fn start_voice_session(state: AppState, out_tx: mpsc::UnboundedSender<OutgoingVo
         embedder: Arc::clone(&state.embedder),
         rag_index: Arc::clone(&state.rag_index),
         wakeword_paths: state.wakeword_paths.clone(),
+        mcu: state.mcu.clone(),
         wake_debounce_frames: 2,
         trailing_silence_ms: 600,
         min_speech_ms: 200,
@@ -356,6 +375,10 @@ async fn run_voice_writer(
             }
             OutgoingVoiceEvent::Error(message) => {
                 let msg = serde_json::json!({"type": "error", "message": message});
+                ws_tx.send(WsMessage::Text(msg.to_string().into())).await.is_ok()
+            }
+            OutgoingVoiceEvent::Interrupt => {
+                let msg = serde_json::json!({"type": "interrupt"});
                 ws_tx.send(WsMessage::Text(msg.to_string().into())).await.is_ok()
             }
         };
@@ -452,7 +475,7 @@ async fn handle_ptt(socket: WebSocket, state: AppState) {
 
     let Some(playback) = state.physical_playback.clone() else {
         let _ = out_tx.send(OutgoingVoiceEvent::Error(
-            "No physical speaker is available on the server, so there's nowhere for Fatih's \
+            "No physical speaker is available on the server, so there's nowhere for the robot's \
              reply to play. Attach a USB speaker and restart the server to use the phone mic."
                 .to_string(),
         ));
@@ -504,6 +527,7 @@ async fn handle_ptt(socket: WebSocket, state: AppState) {
         embedder: Arc::clone(&state.embedder),
         rag_index: Arc::clone(&state.rag_index),
         wakeword_paths: state.wakeword_paths.clone(),
+        mcu: state.mcu.clone(),
         // Unused on this path (no wait_for_wake/listen_for_utterance call
         // ever happens here) but required to construct `OrchestratorDeps`.
         wake_debounce_frames: 2,

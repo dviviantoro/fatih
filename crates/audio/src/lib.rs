@@ -43,7 +43,7 @@ fn log_stream_error(label: &str, err: &cpal::Error, seen: &std::sync::atomic::At
     let n = seen.fetch_add(1, Ordering::Relaxed);
     if n == 0 {
         tracing::warn!("{label} stream error: {err} (further occurrences are rate-limited)");
-    } else if n % XRUN_LOG_EVERY == 0 {
+    } else if n.is_multiple_of(XRUN_LOG_EVERY) {
         tracing::warn!("{label} stream error: {err} ({n} total so far)");
     } else {
         tracing::debug!("{label} stream error: {err}");
@@ -75,7 +75,7 @@ pub fn record_seconds(duration: Duration) -> Result<Vec<f32>, AudioError> {
         cpal::SampleFormat::F32 => {
             let buffer = Arc::clone(&buffer);
             device.build_input_stream(
-                stream_config.clone(),
+                stream_config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
                     if let Ok(mut buf) = buffer.lock() {
                         buf.extend_from_slice(data);
@@ -88,7 +88,7 @@ pub fn record_seconds(duration: Duration) -> Result<Vec<f32>, AudioError> {
         cpal::SampleFormat::I16 => {
             let buffer = Arc::clone(&buffer);
             device.build_input_stream(
-                stream_config.clone(),
+                stream_config,
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
                     if let Ok(mut buf) = buffer.lock() {
                         buf.extend(data.iter().map(|s| f32::from(*s) / f32::from(i16::MAX)));
@@ -390,7 +390,7 @@ impl MicStream {
     ///
     /// Used to make hands-free turn-taking strictly sequential: this board
     /// has no acoustic echo cancellation, so a mic left open while the
-    /// speaker plays picks up Fatih's own voice (and its room echo/tail) as
+    /// speaker plays picks up the robot's own voice (and its room echo/tail) as
     /// if it were the user speaking — which both re-triggers listening on
     /// its own output and, fed through the ASR, produces garbled
     /// nonsense-language transcripts. Muting at the cpal callback (not just
@@ -458,7 +458,7 @@ fn mic_thread(
             let tx = tx.clone();
             let muted = Arc::clone(&muted);
             device.build_input_stream(
-                stream_config.clone(),
+                stream_config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
                     if muted.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
@@ -474,7 +474,7 @@ fn mic_thread(
             let tx = tx.clone();
             let muted = Arc::clone(&muted);
             device.build_input_stream(
-                stream_config.clone(),
+                stream_config,
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
                     if muted.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
@@ -637,7 +637,7 @@ impl PlaybackQueue {
     /// True once everything enqueued so far has actually been output by the
     /// device, not merely handed to the software ring buffer.
     ///
-    /// The orchestrator previously decided "Fatih is done speaking" by
+    /// The orchestrator previously decided "the robot is done speaking" by
     /// comparing wall-clock time elapsed since generation *started* against
     /// total synthesized-audio duration. That undercounts real playback time
     /// whenever TTS synthesis is slower than realtime (each sentence's
@@ -708,7 +708,7 @@ fn playback_thread(
             let volume_cb = Arc::clone(&volume_bits);
             let pending_cb = Arc::clone(&pending_frames);
             device.build_output_stream(
-                stream_config.clone(),
+                stream_config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                     let Ok(mut ring) = ring_cb.lock() else {
                         data.fill(0.0);
@@ -740,7 +740,7 @@ fn playback_thread(
             let volume_cb = Arc::clone(&volume_bits);
             let pending_cb = Arc::clone(&pending_frames);
             device.build_output_stream(
-                stream_config.clone(),
+                stream_config,
                 move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                     let Ok(mut ring) = ring_cb.lock() else {
                         data.fill(0);
@@ -773,7 +773,7 @@ fn playback_thread(
             let volume_cb = Arc::clone(&volume_bits);
             let pending_cb = Arc::clone(&pending_frames);
             device.build_output_stream(
-                stream_config.clone(),
+                stream_config,
                 move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
                     let Ok(mut ring) = ring_cb.lock() else {
                         data.fill(u16::MAX / 2);

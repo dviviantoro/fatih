@@ -1,7 +1,8 @@
 /target
 /models
 /data
-config.toml
+/config.toml
 *.db
 *.db-shm
 *.db-wal
+/scripts/.venv

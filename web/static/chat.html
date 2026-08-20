@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fatih — Chat</title>
+<title>Robot — Chat</title>
 <link rel="stylesheet" href="/style.css">
 <style>
   .page { display: flex; flex-direction: column; height: calc(100vh - 4.5rem); padding-bottom: 1.25rem; }
@@ -12,7 +12,7 @@
     padding: 0.5rem 0.25rem 1rem;
   }
   #messages:empty::before {
-    content: "Ask Fatih anything — it'll answer from your uploaded documents when relevant.";
+    content: "Ask the assistant anything — it'll answer from your uploaded documents when relevant.";
     color: var(--text-faint); font-size: 0.9rem; margin: auto;
   }
   .msg { padding: 0.65rem 0.95rem; border-radius: var(--radius); line-height: 1.5; white-space: pre-wrap; max-width: 78%; box-shadow: var(--shadow-sm); }
@@ -35,13 +35,14 @@
     <a href="/ptt">Phone Mic</a>
     <a href="/handsfree">Hands-free</a>
     <a href="/knowledge">Knowledge</a>
+    <a href="/monitor">Monitor</a>
     <a href="/config">Config</a>
   </div>
 </nav>
 <div class="page">
   <div id="messages"></div>
   <form id="chat-form">
-    <textarea id="chat-input" rows="1" placeholder="Ask Fatih anything..." autofocus></textarea>
+    <textarea id="chat-input" rows="1" placeholder="Ask the assistant anything..." autofocus></textarea>
     <button id="send-btn" class="btn-primary" type="submit">Send</button>
   </form>
 </div>

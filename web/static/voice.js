@@ -16,7 +16,7 @@
   const conversationEl = document.getElementById('conversation');
 
   // Debug/status line (connected/disconnected, etc) — kept separate from
-  // the you/fatih turns so it doesn't get mixed into the conversation.
+  // the you/assistant turns so it doesn't get mixed into the conversation.
   function log(msg) {
     const line = document.createElement('div');
     line.className = 'turn';
@@ -28,17 +28,17 @@
   }
 
   // Streaming turn helpers: `you` turns arrive complete (one ASR transcript
-  // per utterance); `fatih` turns arrive token-by-token from the LLM, same
+  // per utterance); `assistant` turns arrive token-by-token from the LLM, same
   // streaming granularity the text /chat page shows, so this appends to the
   // current turn's bubble rather than creating a new one per token.
-  let currentFatihTurn = null;
+  let currentAssistantTurn = null;
 
   function addTurn(who, text) {
     const el = document.createElement('div');
     el.className = `turn ${who}`;
     const label = document.createElement('span');
     label.className = 'who';
-    label.textContent = who === 'you' ? 'You' : 'Fatih';
+    label.textContent = who === 'you' ? 'You' : 'Assistant';
     el.appendChild(label);
     el.appendChild(document.createTextNode(text));
     conversationEl.appendChild(el);
@@ -46,11 +46,11 @@
     return el;
   }
 
-  function appendFatihToken(text) {
-    if (!currentFatihTurn) {
-      currentFatihTurn = addTurn('fatih', '');
+  function appendAssistantToken(text) {
+    if (!currentAssistantTurn) {
+      currentAssistantTurn = addTurn('assistant', '');
     }
-    currentFatihTurn.appendChild(document.createTextNode(text));
+    currentAssistantTurn.appendChild(document.createTextNode(text));
     conversationEl.scrollTop = conversationEl.scrollHeight;
   }
 
@@ -152,20 +152,20 @@
           if (msg.value === 'listening') {
             stopScheduledPlayback();
             transcriptEl.textContent = '';
-            currentFatihTurn = null;
+            currentAssistantTurn = null;
           }
           break;
         case 'transcript':
           transcriptEl.textContent = msg.text;
           addTurn('you', msg.text);
-          currentFatihTurn = null;
+          currentAssistantTurn = null;
           break;
         case 'response_token':
-          appendFatihToken(msg.text);
+          appendAssistantToken(msg.text);
           break;
         case 'interrupt':
           stopScheduledPlayback();
-          currentFatihTurn = null;
+          currentAssistantTurn = null;
           break;
         case 'audio_chunk_start':
           pendingChunk = { seq: msg.seq, sampleRate: msg.sample_rate };
@@ -193,7 +193,7 @@
       if (active) stopListening('Connection to the server was lost.');
     });
     ws.addEventListener('error', () => {
-      if (active) showError('WebSocket connection error — is fatih-server running?');
+      if (active) showError('WebSocket connection error — is robot-server running?');
     });
   }
 

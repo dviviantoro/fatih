@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn real_vad_reports_silence_as_non_speech() {
         let mut gate = VadGate::new(VadMode::Aggressive);
-        assert_eq!(gate.is_speech(&silent_frame()).unwrap(), false);
+        assert!(!gate.is_speech(&silent_frame()).unwrap());
     }
 
     #[test]

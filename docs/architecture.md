@@ -78,9 +78,25 @@ Two acceptable implementations (see project history — openWakeWord chosen):
   practice and a fallback/hybrid is needed.
 
 Custom wake-word model training is an **offline, one-time step**, not part
-of the running system — see `scripts/train_wakeword.py` (Python,
-openWakeWord's own training pipeline), producing an ONNX head consumed by
-the Rust `wakeword` crate.
+of the running system — see `scripts/train_wakeword.py` (Python, in a
+dedicated `scripts/.venv`; synthesizes training clips via this project's
+own Supertonic TTS, extracts features via the pip `openwakeword` package's
+`AudioFeatures` pointed at this repo's own shared ONNX assets for numerical
+parity, trains a small PyTorch classifier head, exports to ONNX), producing
+a classifier head consumed by the Rust `wakeword` crate. Triggerable from
+`/config`'s "Train a new wake word" field — `api::wakeword_train` runs it
+as a background job (same "kick off, return immediately, poll for status"
+shape as document ingestion) and streams stage/percent/message progress
+to the UI. Trained models accumulate on disk (never deleted automatically)
+and are discoverable via `api::wakeword_models::list_models`
+(`GET /api/wakeword/models`, scans `models/wakeword/*.onnx`), which backs
+`/config`'s "Active wake word" dropdown — so switching back to a
+previously-trained phrase never needs retraining. The produced `.onnx` is
+NOT hot-loaded — model paths aren't hot-reloadable (CLAUDE.md) —
+"Activate" (`POST /api/wakeword/activate`) only writes `config.toml`'s
+`wakeword_classifier_filename` (a targeted line replace, not a full
+TOML reserialize, to preserve comments) and syncs `AppConfig.wake_phrase`
+to match; a human still restarts `robot-server` to actually load it.
 
 ## 5. Streaming LLM → TTS pipeline (critical path for naturalness)
 
@@ -119,8 +135,18 @@ checked/triggered by `orchestrator` when VAD detects user speech during
 ### 6.1 Ingestion (triggered on upload, async job)
 
 1. Extract text (PDF/TXT/MD parsers).
-2. Chunk (fixed-window with overlap, or semantic — start with fixed-window
-   for simplicity: ~500 tokens, ~50 token overlap).
+2. Chunk (`rag::chunk_text`): fixed-window with overlap by default (~500
+   tokens, ~50 token overlap), but Q&A/FAQ-formatted text (detected by a
+   repeating "Q:" marker, `MIN_QA_ENTRIES` occurrences or more) is instead
+   split one chunk per entry, ignoring the word cap entirely. Grouping
+   several short Q&A entries per chunk (even under the word cap) was tried
+   first and still diluted each chunk's embedding enough to break
+   retrieval — a query about one entry's specific topic no longer matched
+   well once 8-9 unrelated entries' text shared the same embedding. See
+   `crates/rag/src/text.rs`'s module for the full story (a real ingested
+   document's own header literally said its entries were meant to be
+   split "per chunk," but PDF extraction dropped the `---` separators it
+   described — `Q:`/`A:` markers survive extraction and are used instead).
 3. Per chunk, one LLM call producing structured JSON: `entities[]`,
    `topics[]` (2–3 tags), `summary` (1–2 sentences). Prompt the LLM to
    return JSON only (see prompt template in `rag` crate).

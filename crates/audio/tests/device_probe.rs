@@ -56,7 +56,7 @@ fn list_audio_devices() {
     match host.default_input_device() {
         Some(d) => println!(
             "default INPUT : {}  (cfg: {:?})",
-            d.to_string(),
+            d,
             d.default_input_config()
                 .map(|c| format!("{} ch @ {} Hz", c.channels(), c.sample_rate()))
                 .unwrap_or_else(|e| format!("ERROR: {e}"))
@@ -66,7 +66,7 @@ fn list_audio_devices() {
     match host.default_output_device() {
         Some(d) => println!(
             "default OUTPUT: {}  (cfg: {:?})",
-            d.to_string(),
+            d,
             d.default_output_config()
                 .map(|c| format!("{} ch @ {} Hz", c.channels(), c.sample_rate()))
                 .unwrap_or_else(|e| format!("ERROR: {e}"))

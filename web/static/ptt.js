@@ -24,17 +24,17 @@
     conversationEl.scrollTop = conversationEl.scrollHeight;
   }
 
-  // `you` turns arrive complete (one ASR transcript per utterance); `fatih`
-  // turns arrive token-by-token, so this appends to the current turn's
+  // `you` turns arrive complete (one ASR transcript per utterance);
+  // `assistant` turns arrive token-by-token, so this appends to the current turn's
   // bubble rather than creating a new one per token.
-  let currentFatihTurn = null;
+  let currentAssistantTurn = null;
 
   function addTurn(who, text) {
     const el = document.createElement('div');
     el.className = `turn ${who}`;
     const label = document.createElement('span');
     label.className = 'who';
-    label.textContent = who === 'you' ? 'You' : 'Fatih';
+    label.textContent = who === 'you' ? 'You' : 'Assistant';
     el.appendChild(label);
     el.appendChild(document.createTextNode(text));
     conversationEl.appendChild(el);
@@ -42,11 +42,11 @@
     return el;
   }
 
-  function appendFatihToken(text) {
-    if (!currentFatihTurn) {
-      currentFatihTurn = addTurn('fatih', '');
+  function appendAssistantToken(text) {
+    if (!currentAssistantTurn) {
+      currentAssistantTurn = addTurn('assistant', '');
     }
-    currentFatihTurn.appendChild(document.createTextNode(text));
+    currentAssistantTurn.appendChild(document.createTextNode(text));
     conversationEl.scrollTop = conversationEl.scrollHeight;
   }
 
@@ -114,7 +114,7 @@
     talkBtn.disabled = value;
   }
 
-  // Fatih's reply plays out of the robot's own physical speaker, not this
+  // The robot's reply plays out of the robot's own physical speaker, not this
   // page — see ws.rs's handle_ptt doc comment. This page only ever sends
   // mic audio and shows text (state + transcript + reply tokens).
   function handleServerMessage(event) {
@@ -127,10 +127,10 @@
         break;
       case 'transcript':
         addTurn('you', msg.text);
-        currentFatihTurn = null;
+        currentAssistantTurn = null;
         break;
       case 'response_token':
-        appendFatihToken(msg.text);
+        appendAssistantToken(msg.text);
         break;
       case 'error':
         showError(msg.message);
@@ -151,7 +151,7 @@
       talkBtn.disabled = true;
     });
     ws.addEventListener('error', () => {
-      showError('WebSocket connection error — is fatih-server running?');
+      showError('WebSocket connection error — is robot-server running?');
     });
   }
 
@@ -204,7 +204,7 @@
       });
     }
 
-    currentFatihTurn = null;
+    currentAssistantTurn = null;
     held = true;
     ws.send(JSON.stringify({ type: 'press' }));
     setState('recording');

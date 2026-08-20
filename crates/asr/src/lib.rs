@@ -10,6 +10,7 @@
 //! negligible here.
 
 mod filter;
+pub mod openrouter;
 mod vocabulary;
 
 use std::io::Cursor;
@@ -18,6 +19,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 pub use filter::filter_transcript;
+pub use openrouter::{OpenRouterAsr, RawTranscript};
 pub use vocabulary::correct_vocabulary;
 
 use serde::Deserialize;
@@ -34,6 +36,58 @@ pub enum AsrError {
     Encode(String),
     #[error("transcription request failed: {0}")]
     Request(String),
+    /// A failure from the optional cloud backend. Distinct from
+    /// [`Self::Request`] so a network/API problem isn't reported as a local
+    /// whisper-server fault.
+    #[error("{0}")]
+    Cloud(String),
+}
+
+/// Which engine transcribes an utterance.
+///
+/// `Local` is the default and the only one that needs no network. Selecting
+/// the cloud backend uploads recorded audio off the device — see
+/// [`crate::openrouter`].
+#[derive(Debug, Clone)]
+pub enum Backend {
+    Local,
+    OpenRouter { api_key: String, model: String },
+}
+
+impl Backend {
+    /// Resolves stored `/config` values into a backend, falling back to
+    /// `Local` (with a warning) when the cloud backend is selected but not
+    /// fully configured — the robot should keep hearing, not go deaf.
+    pub fn from_config(kind: &str, api_key: &str, model: &str) -> Self {
+        if !kind.eq_ignore_ascii_case("openrouter") {
+            return Backend::Local;
+        }
+        if api_key.trim().is_empty() || model.trim().is_empty() {
+            tracing::warn!(
+                has_key = !api_key.trim().is_empty(),
+                has_model = !model.trim().is_empty(),
+                "stt_backend is set to openrouter but the API key or model is missing — \
+                 falling back to local whisper. Fix this in /config."
+            );
+            return Backend::Local;
+        }
+        Backend::OpenRouter {
+            api_key: api_key.to_string(),
+            model: model.to_string(),
+        }
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        matches!(self, Backend::OpenRouter { .. })
+    }
+
+    /// Short label for logs; never includes the key.
+    pub fn label(&self) -> String {
+        match self {
+            Backend::Local => "local".to_string(),
+            Backend::OpenRouter { model, .. } => format!("openrouter:{model}"),
+        }
+    }
 }
 
 /// A transcription result: the raw whisper output (kept for debugging, per
@@ -56,7 +110,7 @@ struct InferenceResponse {
     language: Option<String>,
 }
 
-/// The only languages Fatih is meant to understand, per whisper.cpp's
+/// The only languages the robot is meant to understand, per whisper.cpp's
 /// `whisper_lang_str_full` naming (lowercase full names, not ISO codes).
 /// Anything whisper decodes as something else — which in practice means it
 /// mis-detected room noise/silence/echo as some other language entirely,
@@ -150,6 +204,14 @@ impl AsrEngine {
         })
     }
 
+    /// PID of the `whisper-server` subprocess, so the `/monitor` page can
+    /// report ASR's memory alongside this process's — on this board they are
+    /// the two largest consumers and looking at only one is misleading.
+    /// `None` once the child has been reaped.
+    pub fn subprocess_pid(&self) -> Option<u32> {
+        self._child.id()
+    }
+
     /// Transcribes 16kHz mono f32 PCM samples, applying the noise-tag filter
     /// (architecture.md §7) and the [`ALLOWED_LANGUAGES`] filter before
     /// returning. Language is fixed to multilingual auto-detect at server
@@ -167,6 +229,14 @@ impl AsrEngine {
         samples: Vec<f32>,
         vocabulary_hints: &str,
     ) -> Result<Transcription, AsrError> {
+        let raw = self.transcribe_raw(samples).await?;
+        Ok(finish_transcription(raw, vocabulary_hints))
+    }
+
+    /// Transcribes without any filtering — the shared post-processing lives
+    /// in [`finish_transcription`] so the local and cloud backends can't
+    /// drift apart in how they treat noise tags, languages, or vocabulary.
+    pub async fn transcribe_raw(&self, samples: Vec<f32>) -> Result<RawTranscript, AsrError> {
         let wav_bytes = encode_wav(&samples)?;
 
         let part = reqwest::multipart::Part::bytes(wav_bytes)
@@ -193,27 +263,107 @@ impl AsrEngine {
             .await
             .map_err(|e| AsrError::Request(e.to_string()))?;
 
-        let language_allowed = body
-            .language
-            .as_deref()
-            .is_none_or(|lang| ALLOWED_LANGUAGES.contains(&lang.to_lowercase().as_str()));
-
-        let filtered = if language_allowed {
-            filter::filter_transcript(&body.text)
-                .map(|text| vocabulary::correct_vocabulary(&text, vocabulary_hints))
-        } else {
-            tracing::debug!(
-                text = %body.text,
-                language = ?body.language,
-                "dropped transcript in unsupported language"
-            );
-            None
-        };
-
-        Ok(Transcription {
-            raw: body.text,
-            filtered,
+        Ok(RawTranscript {
+            text: body.text,
+            language: body.language.map(|l| l.to_lowercase()),
         })
+    }
+}
+
+/// Maps the ISO-639-1 codes cloud providers tend to return onto the full
+/// lowercase names whisper.cpp uses, so [`ALLOWED_LANGUAGES`] can gate both
+/// backends with one list. Anything already a full name passes through.
+fn normalize_language(lang: &str) -> String {
+    match lang.trim().to_lowercase().as_str() {
+        "en" => "english",
+        "id" | "in" => "indonesian",
+        "ar" => "arabic",
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+/// Applies the language gate, noise-tag filter, and vocabulary correction to
+/// a raw transcript — shared by every backend so behaviour is identical
+/// whichever one produced the text.
+pub fn finish_transcription(raw: RawTranscript, vocabulary_hints: &str) -> Transcription {
+    let language_allowed = raw
+        .language
+        .as_deref()
+        .map(normalize_language)
+        .is_none_or(|lang| ALLOWED_LANGUAGES.contains(&lang.as_str()));
+
+    let filtered = if language_allowed {
+        filter::filter_transcript(&raw.text)
+            .map(|text| vocabulary::correct_vocabulary(&text, vocabulary_hints))
+    } else {
+        tracing::debug!(
+            text = %raw.text,
+            language = ?raw.language,
+            "dropped transcript in unsupported language"
+        );
+        None
+    };
+
+    Transcription {
+        raw: raw.text,
+        filtered,
+    }
+}
+
+/// Dispatches transcription to the local `whisper-server` or to OpenRouter,
+/// per `/config`'s "Speech-to-text backend". The local engine stays running
+/// either way, so switching back is instant.
+pub struct TranscriptionEngine {
+    local: std::sync::Arc<AsrEngine>,
+    cloud: OpenRouterAsr,
+}
+
+impl TranscriptionEngine {
+    pub fn new(local: std::sync::Arc<AsrEngine>) -> Self {
+        Self {
+            local,
+            cloud: OpenRouterAsr::new(),
+        }
+    }
+
+    pub fn local(&self) -> &std::sync::Arc<AsrEngine> {
+        &self.local
+    }
+
+    pub fn openrouter(&self) -> &OpenRouterAsr {
+        &self.cloud
+    }
+
+    /// Transcribes 16 kHz mono f32 PCM with the selected backend.
+    ///
+    /// A cloud failure falls back to the local engine rather than losing the
+    /// utterance: the user already spoke, and answering late beats not
+    /// answering. The fallback is logged at `warn` so it isn't silent.
+    pub async fn transcribe(
+        &self,
+        backend: &Backend,
+        samples: Vec<f32>,
+        vocabulary_hints: &str,
+    ) -> Result<Transcription, AsrError> {
+        let raw = match backend {
+            Backend::Local => self.local.transcribe_raw(samples).await?,
+            Backend::OpenRouter { api_key, model } => {
+                let wav = encode_wav(&samples)?;
+                match self.cloud.transcribe(api_key, model, wav).await {
+                    Ok(raw) => raw,
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "cloud transcription failed; retrying this utterance on the local \
+                             model so the turn isn't lost"
+                        );
+                        self.local.transcribe_raw(samples).await?
+                    }
+                }
+            }
+        };
+        Ok(finish_transcription(raw, vocabulary_hints))
     }
 }
 
@@ -238,4 +388,85 @@ fn encode_wav(samples: &[f32]) -> Result<Vec<u8>, AsrError> {
         .finalize()
         .map_err(|e| AsrError::Encode(e.to_string()))?;
     Ok(buf.into_inner())
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+
+    fn raw(text: &str, language: Option<&str>) -> RawTranscript {
+        RawTranscript {
+            text: text.to_string(),
+            language: language.map(|l| l.to_string()),
+        }
+    }
+
+    #[test]
+    fn local_is_the_default_for_anything_but_openrouter() {
+        assert!(!Backend::from_config("local", "k", "m").is_cloud());
+        assert!(!Backend::from_config("", "k", "m").is_cloud());
+    }
+
+    #[test]
+    fn half_configured_cloud_falls_back_to_local() {
+        assert!(!Backend::from_config("openrouter", "", "m").is_cloud());
+        assert!(!Backend::from_config("openrouter", "k", "").is_cloud());
+    }
+
+    #[test]
+    fn cloud_selected_with_key_and_model() {
+        let b = Backend::from_config("OpenRouter", "sk-or-secret", "openai/whisper-1");
+        assert!(b.is_cloud());
+        assert_eq!(b.label(), "openrouter:openai/whisper-1");
+        assert!(!b.label().contains("secret"));
+    }
+
+    /// Cloud providers answer with ISO codes, whisper.cpp with full names —
+    /// both have to pass the same language gate.
+    #[test]
+    fn iso_codes_normalize_to_whisper_language_names() {
+        assert_eq!(normalize_language("en"), "english");
+        assert_eq!(normalize_language("ID"), "indonesian");
+        assert_eq!(normalize_language("ar"), "arabic");
+        assert_eq!(normalize_language("english"), "english");
+        assert_eq!(normalize_language(" Indonesian "), "indonesian");
+    }
+
+    #[test]
+    fn unknown_language_passes_through_and_is_then_rejected() {
+        assert_eq!(normalize_language("ko"), "ko");
+        let t = finish_transcription(raw("안녕하세요", Some("ko")), "");
+        assert!(t.filtered.is_none(), "unsupported language must be dropped");
+        assert_eq!(t.raw, "안녕하세요", "raw text is still kept for debugging");
+    }
+
+    #[test]
+    fn iso_coded_supported_language_is_accepted() {
+        // Regression: an "en" from a cloud provider must not be dropped just
+        // because whisper.cpp would have said "english".
+        let t = finish_transcription(raw("hello there", Some("en")), "");
+        assert_eq!(t.filtered.as_deref(), Some("hello there"));
+    }
+
+    #[test]
+    fn missing_language_is_allowed() {
+        let t = finish_transcription(raw("hello there", None), "");
+        assert_eq!(t.filtered.as_deref(), Some("hello there"));
+    }
+
+    #[test]
+    fn noise_tags_are_filtered_for_either_backend() {
+        let t = finish_transcription(raw("[BLANK_AUDIO]", Some("english")), "");
+        assert!(t.filtered.is_none());
+    }
+
+    #[test]
+    fn vocabulary_hints_apply_to_cloud_results_too() {
+        let t = finish_transcription(raw("tajaka is here", Some("en")), "Tazakka");
+        assert!(
+            t.filtered.as_deref().is_some_and(|s| s.contains("Tazakka")),
+            "got {:?}",
+            t.filtered
+        );
+    }
 }

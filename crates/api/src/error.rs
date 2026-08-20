@@ -20,6 +20,11 @@ pub enum ApiError {
     UnsupportedMediaType(String),
     #[error("{0}")]
     Internal(String),
+    /// An upstream service this server depends on failed or was unreachable
+    /// — currently only OpenRouter. Distinct from `Internal` so the client
+    /// can tell "the robot is broken" from "the thing the robot called is".
+    #[error("{0}")]
+    BadGateway(String),
     #[error(transparent)]
     Db(#[from] db::DbError),
     #[error(transparent)]
@@ -43,6 +48,7 @@ impl IntoResponse for ApiError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "INTERNAL_ERROR".to_string(),
             ),
+            ApiError::BadGateway(_) => (StatusCode::BAD_GATEWAY, "BAD_GATEWAY".to_string()),
             ApiError::Db(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "INTERNAL_ERROR".to_string(),

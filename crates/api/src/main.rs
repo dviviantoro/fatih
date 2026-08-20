@@ -3,7 +3,10 @@ mod doc;
 mod error;
 mod routes;
 mod state;
+mod system_stats;
 mod tls;
+mod wakeword_models;
+mod wakeword_train;
 mod ws;
 
 use std::collections::HashMap;
@@ -49,9 +52,9 @@ fn forward_to_broadcast(
 fn spawn_orchestrator(
     wakeword_paths: orchestrator::WakewordPaths,
     db: db::Db,
-    llm: Arc<llm::LlmEngine>,
-    asr: Arc<asr::AsrEngine>,
-    tts: Arc<tts::SharedTtsEngine>,
+    llm: Arc<llm::ChatEngine>,
+    asr: Arc<asr::TranscriptionEngine>,
+    tts: Arc<tts::SpeechEngine>,
     voice_styles: Arc<HashMap<String, Arc<tts::Style>>>,
     embedder: Arc<rag::SharedEmbeddingEngine>,
     rag_index: Arc<tokio::sync::RwLock<rag::RetrievalIndex>>,
@@ -61,6 +64,7 @@ fn spawn_orchestrator(
     devices: audio::DeviceSelection,
     playback: Arc<audio::PlaybackQueue>,
     handsfree: Arc<state::HandsFreeStatus>,
+    mcu: Option<mcu::McuLink>,
 ) -> tokio::task::JoinHandle<()> {
     let (transcript_tx, transcript_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let (response_tx, response_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -76,6 +80,7 @@ fn spawn_orchestrator(
         embedder,
         rag_index,
         wakeword_paths,
+        mcu: mcu.clone(),
         wake_debounce_frames: 2,
         trailing_silence_ms: 600,
         min_speech_ms: 200,
@@ -97,6 +102,108 @@ fn spawn_orchestrator(
             }
         }
     })
+}
+
+/// Opens the microcontroller link if `/config` asks for one.
+///
+/// Returns `None` on failure rather than aborting startup: a robot that can
+/// still see, hear and talk but can't move is far more useful than one that
+/// refuses to boot because a USB cable is loose. The reason is logged, and
+/// `/config` shows the configured mode either way.
+async fn connect_mcu(config: &db::AppConfig) -> Option<mcu::McuLink> {
+    let transport = match config.mcu_mode.as_str() {
+        "serial" => {
+            if config.mcu_port.trim().is_empty() {
+                tracing::warn!("MCU mode is 'serial' but no port is configured; motion disabled");
+                return None;
+            }
+            mcu::Transport::Serial {
+                port: config.mcu_port.clone(),
+                baud: config.mcu_baud,
+            }
+        }
+        "simulated" => mcu::Transport::Simulated,
+        _ => return None,
+    };
+    match mcu::McuLink::connect(transport).await {
+        Ok(link) => Some(link),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not open the MCU link; motion disabled this run");
+            None
+        }
+    }
+}
+
+/// Loads the models that are otherwise deferred to first use, in the
+/// background, so their cost doesn't land on the first thing the user says.
+///
+/// Failures are logged and ignored: warm-up is an optimization, and a robot
+/// that can still answer (just slower the first time) is better than one that
+/// refuses to start because a warm-up request failed.
+fn spawn_warmup(
+    embedder: Arc<rag::SharedEmbeddingEngine>,
+    llm: Arc<llm::ChatEngine>,
+    document_count: usize,
+) {
+    tokio::spawn(async move {
+        // A model with no documents never routes, so loading the embedder
+        // would be pure waste — that's the case the laziness exists for.
+        if document_count > 0 {
+            let started = std::time::Instant::now();
+            match embedder.embed("warmup".to_string()).await {
+                Ok(_) => tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "RAG embedding model warmed up (first query no longer pays for this)"
+                ),
+                Err(e) => tracing::warn!(error = %e, "embedding warm-up failed; it will load on first use"),
+            }
+        } else {
+            tracing::info!("no documents ingested; skipping embedding warm-up");
+        }
+
+        // One tiny decode so the first real reply doesn't pay CUDA graph
+        // setup and KV-cache first-touch costs.
+        let started = std::time::Instant::now();
+        let cfg = llm::GenerationConfig {
+            max_tokens: 1,
+            ..llm::GenerationConfig::default()
+        };
+        let messages = [llm::ChatMessage {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+        }];
+        match llm.generate_chat_stream(&llm::Backend::Local, &messages, cfg) {
+            Ok(mut rx) => {
+                while rx.recv().await.is_some() {}
+                tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "local LLM warmed up"
+                );
+            }
+            Err(e) => tracing::warn!(error = %e, "LLM warm-up failed; first reply will be slower"),
+        }
+    });
+}
+
+/// Picks the rustls crypto provider for this process, explicitly.
+///
+/// Two arrive in the dependency tree — `axum-server` (the HTTPS listener)
+/// brings `aws-lc-rs`, and `reqwest` (the OpenRouter client) brings `ring`.
+/// With more than one compiled in, rustls refuses to guess and every TLS
+/// operation panics at runtime with "Call CryptoProvider::install_default()
+/// before this point". Choosing here fixes both users at once.
+///
+/// `aws-lc-rs` rather than `ring` because the HTTPS listener is the load-
+/// bearing TLS path: it serves `/ptt` to phones, which browsers require a
+/// secure context for. An `Err` means a provider was already installed,
+/// which is fine — the point is only that exactly one ends up active.
+fn install_crypto_provider() {
+    if rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .is_err()
+    {
+        tracing::debug!("a rustls crypto provider was already installed");
+    }
 }
 
 /// Resolves once a shutdown signal (Ctrl+C or SIGTERM) is received.
@@ -209,6 +316,60 @@ fn init_logging() {
     llm::route_llama_logs_to_tracing();
 }
 
+/// Reads `/proc/meminfo` and refuses to start if available RAM plus free
+/// swap is below a safety floor. This board has 7.4GB of unified RAM shared
+/// across every model (LLM ~2.5GB, ASR's whisper-server subprocess ~1GB,
+/// TTS ~0.5GB, wake word negligible, RAG embeddings loaded lazily — see
+/// `SharedEmbeddingEngine`), and has been observed getting OOM-killed by
+/// the kernel with no application-level log line at all when something
+/// else (most often a concurrent `cargo build`) was also competing for
+/// memory. This isn't a guarantee against OOM later — memory pressure can
+/// still rise after startup — it just turns "silently vanished" into a
+/// clear diagnostic when the starting point is already hopeless.
+///
+/// A missing/unreadable `/proc/meminfo` (non-Linux, restricted container)
+/// just skips the check rather than blocking startup over it.
+fn check_available_memory() {
+    const MIN_HEADROOM_KIB: u64 = 3_000_000; // ~2.9GB combined RAM+swap floor
+
+    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+        tracing::warn!("could not read /proc/meminfo; skipping startup memory check");
+        return;
+    };
+
+    let read_kib = |key: &str| -> u64 {
+        meminfo
+            .lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+
+    let mem_available_kib = read_kib("MemAvailable:");
+    let swap_free_kib = read_kib("SwapFree:");
+    let headroom_kib = mem_available_kib + swap_free_kib;
+
+    tracing::info!(
+        mem_available_mb = mem_available_kib / 1024,
+        swap_free_mb = swap_free_kib / 1024,
+        "startup memory headroom check"
+    );
+
+    if headroom_kib < MIN_HEADROOM_KIB {
+        tracing::error!(
+            available_mb = headroom_kib / 1024,
+            required_mb = MIN_HEADROOM_KIB / 1024,
+            "not enough memory+swap headroom to safely load the LLM/ASR/TTS models — refusing \
+             to start rather than risk a silent OOM-kill partway through loading. Free memory \
+             first — check what's using it: ps -eo pid,rss,cmd --sort=-rss | head. A common \
+             cause on this board: `cargo build`/`cargo check` running at the same time as an \
+             already-running robot-server — stop it first with: pkill -x robot-server"
+        );
+        std::process::exit(1);
+    }
+}
+
 #[tokio::main]
 async fn main() {
     init_logging();
@@ -216,7 +377,7 @@ async fn main() {
     // No CLI framework — one boolean flag doesn't need one. `--headless`
     // (or `-H`) skips the web server and browser UI entirely: just the
     // physical hands-free loop, for running unattended on the robot itself
-    // (see `start.sh`, which is the friendlier way to invoke this).
+    // (see `run.sh`, which is the friendlier way to invoke this).
     let headless = std::env::args().any(|a| a == "--headless" || a == "-H");
     // Web server stays on (so a phone can reach `/ptt`), but the physical
     // USB mic/speaker hands-free loop is skipped — otherwise it would sit
@@ -230,7 +391,12 @@ async fn main() {
         );
         std::process::exit(1);
     }
-    tracing::info!(headless, phone_mic_only, "starting fatih-server");
+    // ROBOT_ONNX_CPU_ONLY is read directly by tts/rag/wakeword's own
+    // `prefer_cuda` helpers (set by `run.sh`'s `cpu` onnx-mode argument);
+    // logged here too so the running server's own log confirms which mode
+    // it came up in without having to go re-check how it was launched.
+    let onnx_gpu = std::env::var_os("ROBOT_ONNX_CPU_ONLY").is_none();
+    tracing::info!(headless, phone_mic_only, onnx_gpu, "starting robot-server");
 
     let settings =
         Settings::load("config.toml", "config.example.toml").expect("failed to load config.toml");
@@ -247,8 +413,8 @@ async fn main() {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
             tracing::error!(
-                "port {addr} is already in use — another fatih-server is probably still \
-                 running. Stop it first (pkill -f fatih-server), or change [server] port \
+                "port {addr} is already in use — another robot-server is probably still \
+                 running. Stop it first (pkill -f robot-server), or change [server] port \
                  in config.toml."
             );
             std::process::exit(1);
@@ -258,6 +424,15 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    // Same "fail fast and obviously" reasoning as the port-bind check above,
+    // for memory instead of the port: this board has been observed getting
+    // silently OOM-killed by the kernel partway through model loading (zero
+    // application-level log line — the process just vanishes). Catching a
+    // critically low starting point here trades that for a clear, actionable
+    // error. See CLAUDE.md's "Memory footprint and safety" section.
+    check_available_memory();
+    install_crypto_provider();
 
     // Model paths are deliberately NOT hot-reloadable (CLAUDE.md) — a
     // `/config` selection only takes effect on the next restart, which is
@@ -282,14 +457,37 @@ async fn main() {
         );
         startup_config.embedding_model_path.clone()
     };
+    let whisper_model_path = if startup_config.asr_model_path.trim().is_empty() {
+        settings.models.whisper_model_path.clone()
+    } else {
+        tracing::info!(
+            path = %startup_config.asr_model_path,
+            "using ASR model selected via /config (overrides config.toml)"
+        );
+        startup_config.asr_model_path.clone()
+    };
+
+    // `/config`'s per-stage compute device. Restart-only by nature: each of
+    // these is fixed when the model loads.
+    let llm_on_gpu = startup_config.llm_device != "cpu";
+    let stt_on_gpu = startup_config.stt_device != "cpu";
+    let tts_on_gpu = startup_config.tts_device != "cpu";
+    tracing::info!(
+        llm = %startup_config.llm_device,
+        stt = %startup_config.stt_device,
+        tts = %startup_config.tts_device,
+        "compute devices for the offline engines"
+    );
 
     tracing::info!(
         path = %llm_gguf_path,
+        device = %startup_config.llm_device,
         "loading LLM model (this can take a while on first load)"
     );
     let llm_engine = match llm::LlmEngine::load(
         Path::new(&llm_gguf_path),
-        999,
+        // 0 offloaded layers == run entirely on the CPU cores.
+        if llm_on_gpu { 999 } else { 0 },
         NonZeroU32::new(4096).expect("4096 is nonzero"),
     ) {
         Ok(engine) => engine,
@@ -306,28 +504,37 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let llm_engine = Arc::new(llm_engine);
+    // Wrapped in a `ChatEngine` so a turn can be routed to OpenRouter
+    // instead without unloading the local model — switching backends in
+    // /config is immediate and reversible, unlike changing model *paths*.
+    let llm_engine = Arc::new(llm::ChatEngine::new(Arc::new(llm_engine)));
     tracing::info!("LLM model loaded");
 
     tracing::info!(
-        path = %settings.models.whisper_model_path,
+        path = %whisper_model_path,
         "starting whisper-server for ASR"
     );
     let asr_engine = asr::AsrEngine::load(
         Path::new(&settings.models.whisper_server_bin),
-        Path::new(&settings.models.whisper_model_path),
+        Path::new(&whisper_model_path),
         settings.models.whisper_server_port,
-        true,
+        stt_on_gpu,
     )
     .await
     .expect("failed to start whisper-server");
-    let asr_engine = Arc::new(asr_engine);
+    // Wrapped in a dispatcher so a turn can be transcribed by OpenRouter
+    // instead; the local whisper-server keeps running either way, and stays
+    // reachable via `.local()` (the `/monitor` page needs its pid).
+    let asr_engine = Arc::new(asr::TranscriptionEngine::new(Arc::new(asr_engine)));
     tracing::info!("ASR (whisper-server) ready");
 
     tracing::info!(dir = %settings.models.tts_model_dir, "loading TTS model");
     let tts_onnx_dir = Path::new(&settings.models.tts_model_dir).join("onnx");
-    let tts_engine = tts::TtsEngine::load(&tts_onnx_dir).expect("failed to load TTS model");
-    let tts_engine = Arc::new(tts::SharedTtsEngine::new(tts_engine));
+    let tts_engine =
+        tts::TtsEngine::load_on(&tts_onnx_dir, tts_on_gpu).expect("failed to load TTS model");
+    let tts_engine = Arc::new(tts::SpeechEngine::new(Arc::new(tts::SharedTtsEngine::new(
+        tts_engine,
+    ))));
     tracing::info!("TTS model loaded");
 
     let (voices, voice_styles) = discover_voices(&settings.models.tts_model_dir);
@@ -335,14 +542,36 @@ async fn main() {
     db.seed_voices(voices).await.expect("failed to seed voices");
     let voice_styles = Arc::new(voice_styles);
 
-    tracing::info!("loading RAG embedding model");
-    let embedding_engine = rag::EmbeddingEngine::load(
-        Path::new(&embedding_model_path),
-        Path::new(&settings.models.embedding_tokenizer_path),
-    )
-    .expect("failed to load embedding model");
-    let embedder = Arc::new(rag::SharedEmbeddingEngine::new(embedding_engine));
-    tracing::info!("RAG embedding model loaded");
+    // Not loaded here — `SharedEmbeddingEngine` loads the ~400-600MB ONNX
+    // model lazily, on first actual RAG use (a knowledge-base query or
+    // document upload), so plain conversation with no documents ingested
+    // never pays for it. See `SharedEmbeddingEngine`'s doc comment. We do
+    // still check the files exist now, so a bad `/config` model path is
+    // caught at startup rather than surfacing as a silent per-turn RAG
+    // failure deep into first use.
+    for (label, path) in [
+        ("embedding model", embedding_model_path.as_str()),
+        (
+            "embedding tokenizer",
+            settings.models.embedding_tokenizer_path.as_str(),
+        ),
+    ] {
+        if !Path::new(path).exists() {
+            tracing::warn!(
+                path,
+                "{label} file not found — RAG (knowledge-base) queries and document uploads \
+                 will fail until this is fixed; the rest of the server is unaffected"
+            );
+        }
+    }
+    let embedder = Arc::new(rag::SharedEmbeddingEngine::new_lazy(
+        Path::new(&embedding_model_path).to_path_buf(),
+        Path::new(&settings.models.embedding_tokenizer_path).to_path_buf(),
+    ));
+    tracing::info!(
+        path = %embedding_model_path,
+        "RAG embedding model registered (loads lazily on first knowledge-base use)"
+    );
 
     let initial_index = rag::load_index(&db)
         .await
@@ -354,12 +583,34 @@ async fn main() {
     );
     let rag_index = Arc::new(tokio::sync::RwLock::new(initial_index));
 
+    // Warm the lazily-loaded pieces in the background, *after* the server is
+    // otherwise ready.
+    //
+    // "Lazy" was hiding a 6.5s stall in the worst possible place: RAG routing
+    // embeds every query once any document exists, so the embedding model
+    // actually loaded on the user's *first utterance*, not on some later
+    // knowledge-base action. Measured: first chat 10.1s, second 1.2s.
+    // Loading it here instead costs nothing at steady state — the GPU is idle
+    // right after startup — and keeps the laziness benefit for a robot with
+    // no documents at all, which still never pays for it.
+    spawn_warmup(Arc::clone(&embedder), Arc::clone(&llm_engine), rag_index.read().await.document_count());
+
     let wakeword_dir = Path::new(&settings.models.wakeword_model_dir);
     let wakeword_paths = orchestrator::WakewordPaths {
         melspectrogram: wakeword_dir.join("melspectrogram.onnx"),
         embedding: wakeword_dir.join("embedding_model.onnx"),
         classifier: wakeword_dir.join(&settings.models.wakeword_classifier_filename),
     };
+
+    let mcu_link = connect_mcu(&startup_config).await;
+    if let Some(link) = mcu_link.as_ref() {
+        // A known-good starting pose: neutral face, nothing moving. Without
+        // this the robot inherits whatever the firmware was left in.
+        link.send(mcu::Command::Stop);
+        link.send(mcu::Command::Emotion {
+            emotion: mcu::Emotion::Neutral,
+        });
+    }
 
     let (orchestrator_status, _) = tokio::sync::broadcast::channel(16);
     let (handsfree_transcript, _) = tokio::sync::broadcast::channel::<String>(64);
@@ -398,7 +649,7 @@ async fn main() {
              phone on the same network to use it as the mic instead"
         );
         handsfree.set_stopped(
-            "disabled: server started in phone-mic mode (./start.sh phone-mic) — the physical \
+            "disabled: server started in phone-mic mode (./run.sh phone-mic) — the physical \
              USB mic/speaker loop is intentionally off so it doesn't compete with the phone mic"
                 .to_string(),
         );
@@ -420,6 +671,7 @@ async fn main() {
                 audio_devices,
                 playback,
                 Arc::clone(&handsfree),
+                mcu_link.clone(),
             )),
             None => {
                 handsfree.set_stopped("no physical speaker attached".to_string());
@@ -443,7 +695,7 @@ async fn main() {
         run_web_server(
             settings, addr, listener, db, llm_engine, asr_engine, tts_engine, voice_styles,
             orchestrator_status, embedder, rag_index, wakeword_paths, handsfree_transcript,
-            handsfree_response, handsfree, physical_playback,
+            handsfree_response, handsfree, physical_playback, mcu_link,
         )
         .await;
     }
@@ -471,9 +723,9 @@ async fn run_web_server(
     addr: String,
     listener: tokio::net::TcpListener,
     db: db::Db,
-    llm_engine: Arc<llm::LlmEngine>,
-    asr_engine: Arc<asr::AsrEngine>,
-    tts_engine: Arc<tts::SharedTtsEngine>,
+    llm_engine: Arc<llm::ChatEngine>,
+    asr_engine: Arc<asr::TranscriptionEngine>,
+    tts_engine: Arc<tts::SpeechEngine>,
     voice_styles: Arc<HashMap<String, Arc<tts::Style>>>,
     orchestrator_status: tokio::sync::broadcast::Sender<orchestrator::State>,
     embedder: Arc<rag::SharedEmbeddingEngine>,
@@ -483,7 +735,14 @@ async fn run_web_server(
     handsfree_response: tokio::sync::broadcast::Sender<String>,
     handsfree: Arc<state::HandsFreeStatus>,
     physical_playback: Option<Arc<audio::PlaybackQueue>>,
+    mcu_link: Option<mcu::McuLink>,
 ) {
+    // Started here (not at model-load time) so its first published sample
+    // reflects a server that is actually up, and so it can name the ASR
+    // subprocess's pid — which only exists once `AsrEngine` has spawned it.
+    let system_monitor = system_stats::SystemMonitor::new();
+    system_monitor.spawn(asr_engine.local().subprocess_pid());
+
     let state = AppState {
         db,
         llm: llm_engine,
@@ -500,6 +759,9 @@ async fn run_web_server(
         handsfree,
         physical_playback,
         models: settings.models.clone(),
+        wakeword_trainer: Arc::new(wakeword_train::WakewordTrainer::new()),
+        system_monitor,
+        mcu: mcu_link,
     };
 
     let app = Router::new()
@@ -514,6 +776,15 @@ async fn run_web_server(
             get(routes::config::get_config).put(routes::config::update_config),
         )
         .route("/api/models", get(routes::config::list_models))
+        .route(
+            "/api/wakeword/retrain",
+            post(routes::wakeword::start_retrain).get(routes::wakeword::get_retrain_status),
+        )
+        .route("/api/wakeword/models", get(routes::wakeword::list_models))
+        .route(
+            "/api/wakeword/activate",
+            post(routes::wakeword::activate_model),
+        )
         .route(
             "/api/documents",
             get(routes::documents::list_documents).post(routes::documents::upload_document),
@@ -539,6 +810,25 @@ async fn run_web_server(
         .route(
             "/api/voices/{id}/preview",
             post(routes::voices::preview_voice),
+        )
+        .route("/api/system", get(routes::system::get_system_stats))
+        .route("/api/mcu/ports", get(routes::mcu::list_ports))
+        .route("/api/mcu/test", post(routes::mcu::test_movement))
+        .route(
+            "/api/openrouter/models",
+            get(routes::openrouter::list_openrouter_models),
+        )
+        .route(
+            "/api/openrouter/test",
+            post(routes::openrouter::test_openrouter),
+        )
+        .route(
+            "/api/openrouter/tts-models",
+            get(routes::openrouter::list_tts_models),
+        )
+        .route(
+            "/api/openrouter/test-voice",
+            post(routes::openrouter::test_openrouter_voice),
         )
         .route("/ws/chat", get(ws::ws_chat))
         .route("/ws/voice", get(ws::ws_voice))
@@ -581,6 +871,12 @@ async fn run_web_server(
                 axum::response::Html(include_str!("../../../web/static/config.html"))
             }),
         )
+        .route(
+            "/monitor",
+            get(|| async {
+                axum::response::Html(include_str!("../../../web/static/monitor.html"))
+            }),
+        )
         .with_state(state)
         .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
         .fallback_service(ServeDir::new("web/static"))
@@ -601,7 +897,7 @@ async fn run_web_server(
         .parse()
         .expect("invalid tls bind address");
 
-    tracing::info!("fatih-server listening on http://{addr} and https://{tls_addr}");
+    tracing::info!("robot-server listening on http://{addr} and https://{tls_addr}");
 
     let https_handle = axum_server::Handle::new();
     let shutdown_https_handle = https_handle.clone();

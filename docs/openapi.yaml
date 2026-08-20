@@ -1,8 +1,8 @@
 openapi: 3.0.3
 info:
-  title: Fatih Voice Assistant API
+  title: Robot Voice Assistant API
   description: >
-    Local API for the Fatih offline voice assistant robot. Backs the web UI
+    Local API for the offline voice assistant robot. Backs the web UI
     (chat, hands-free voice, knowledge ingestion, configuration) documented
     in ui_architecture.md. This file is a hand-written baseline target —
     the running server serves a utoipa-generated spec at

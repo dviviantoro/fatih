@@ -1,0 +1,16 @@
+[env]
+# Jetson Orin Nano Super is compute capability 8.7. Restricting to just this
+# architecture (instead of the default multi-arch list) cuts llama-cpp-sys-2
+# and whisper-rs-sys's vendored CUDA builds from ~80min to a few minutes.
+CMAKE_CUDA_ARCHITECTURES = "87"
+
+# The `ort` crate (tts/rag/wakeword) has no prebuilt CUDA binary for
+# aarch64-unknown-linux-gnu at all — its own download manifest only offers a
+# CPU-only build for this target, for any `ort` version. Point it instead at
+# a CUDA-enabled ONNX Runtime built from source for this board (see
+# scripts/build_onnxruntime_gpu.sh) and installed to /usr/local/lib.
+# ORT_LIB_LOCATION also just needs to be *a* valid answer at `cargo check`
+# time even on a machine without the custom build — see that script's doc
+# comment for what breaks without it.
+ORT_LIB_LOCATION = "/usr/local/lib"
+ORT_PREFER_DYNAMIC_LINK = "1"

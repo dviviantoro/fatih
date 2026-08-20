@@ -1,6 +1,6 @@
 # database_schema.md — SQLite Schema
 
-Single SQLite file at `data/fatih.db`, accessed via `rusqlite` (or `sqlx`
+Single SQLite file at `data/robot.db`, accessed via `rusqlite` (or `sqlx`
 with the `sqlite` feature — pick one in `db` crate and stay consistent).
 Embeddings are stored as raw `BLOB` (little-endian `f32` array) and loaded
 into memory at startup for brute-force cosine search per
@@ -157,7 +157,7 @@ Seed rows (inserted on first run if missing):
 
 | key | default value |
 |---|---|
-| `system_prompt` | `"You are Fatih, a helpful voice assistant..."` |
+| `system_prompt` | `"You are a helpful voice assistant."` |
 | `tts_voice` | `"default"` |
 | `idle_timeout_seconds` | `"9"` |
 | `wake_threshold` | `"0.6"` |

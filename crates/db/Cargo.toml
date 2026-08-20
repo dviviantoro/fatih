@@ -13,3 +13,11 @@ uuid.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 rusqlite_migration = "1"
 utoipa = "5"
+
+# Integration tests under `tests/` link against this crate's public API only,
+# so the deps they use themselves have to be repeated here.
+[dev-dependencies]
+tokio.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }

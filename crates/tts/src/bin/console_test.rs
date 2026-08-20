@@ -11,7 +11,7 @@ fn main() {
         .unwrap_or_else(|| "models/tts/voice_styles/M1.json".to_string());
     let text = std::env::args()
         .nth(3)
-        .unwrap_or_else(|| "Hello, I am Fatih, your offline voice assistant.".to_string());
+        .unwrap_or_else(|| "Hello, I am your offline voice assistant.".to_string());
 
     println!("loading tts engine from {onnx_dir}");
     let mut engine =

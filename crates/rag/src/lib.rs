@@ -3,10 +3,11 @@ mod index;
 mod ingest;
 mod text;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use db::{Db, DocumentStatus};
-use llm::LlmEngine;
+use llm::{Backend, ChatEngine};
 
 pub use embedding::EmbeddingEngine;
 pub use index::{cosine_similarity, ChunkRecord, DocumentSummaryRecord, RetrievalIndex};
@@ -30,31 +31,76 @@ pub enum RagError {
     Db(#[from] db::DbError),
 }
 
+/// Not yet loaded (just the paths needed to load it) vs. loaded and ready.
+// Boxing the loaded variant would shrink this enum from ~1.5KB to a pointer,
+// but exactly one of these exists per process and it guards a ~450MB model —
+// the saving is noise, and the indirection would only obscure the state
+// machine. Measured footprints are in RESOURCE.md.
+#[allow(clippy::large_enum_variant)]
+enum EmbeddingState {
+    Unloaded {
+        model_path: PathBuf,
+        tokenizer_path: PathBuf,
+    },
+    Loaded(EmbeddingEngine),
+}
+
+impl EmbeddingState {
+    /// Loads the model on first call (a knowledge-base query or document
+    /// upload); every call after that reuses the already-loaded session.
+    fn get_or_load(&mut self) -> Result<&mut EmbeddingEngine, RagError> {
+        if let EmbeddingState::Unloaded { model_path, tokenizer_path } = self {
+            tracing::info!(path = %model_path.display(), "loading RAG embedding model (first use)");
+            let engine = EmbeddingEngine::load(model_path, tokenizer_path)?;
+            tracing::info!("RAG embedding model loaded");
+            *self = EmbeddingState::Loaded(engine);
+        }
+        let EmbeddingState::Loaded(engine) = self else {
+            // Only reachable if the `if let` above didn't run because we were
+            // already `Loaded` — i.e. never, but a typed error costs nothing
+            // and keeps this crate panic-free per CLAUDE.md.
+            return Err(RagError::Inference(
+                "embedding engine failed to initialize".to_string(),
+            ));
+        };
+        Ok(engine)
+    }
+}
+
 /// Thread-safe wrapper around [`EmbeddingEngine`] for use from async
 /// handlers (ONNX Runtime sessions require `&mut self` to run, mirroring
 /// `tts::SharedTtsEngine`'s approach).
+///
+/// Loads lazily, not at construction — this is a ~400-600MB ONNX model
+/// (more once the CUDA execution provider's own context overhead is
+/// counted) that plain conversation with no documents ingested never
+/// touches. On a board with 7.4GB of unified RAM shared across every model,
+/// keeping it out of resident memory until a knowledge-base query or
+/// document upload actually needs it is worth more than the one-time load
+/// latency on first use.
 pub struct SharedEmbeddingEngine {
-    inner: Mutex<EmbeddingEngine>,
+    inner: Mutex<EmbeddingState>,
     pub dim: usize,
 }
 
 impl SharedEmbeddingEngine {
-    pub fn new(engine: EmbeddingEngine) -> Self {
-        let dim = engine.dim;
+    pub fn new_lazy(model_path: PathBuf, tokenizer_path: PathBuf) -> Self {
         Self {
-            inner: Mutex::new(engine),
-            dim,
+            inner: Mutex::new(EmbeddingState::Unloaded { model_path, tokenizer_path }),
+            // Fixed by the model this deployment ships with (see
+            // `EmbeddingEngine::load`) — known without loading anything.
+            dim: 384,
         }
     }
 
     pub async fn embed(self: &Arc<Self>, text: String) -> Result<Vec<f32>, RagError> {
         let shared = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let mut engine = shared
+            let mut state = shared
                 .inner
                 .lock()
                 .map_err(|_| RagError::Inference("embedding engine mutex poisoned".to_string()))?;
-            engine.embed(&text)
+            state.get_or_load()?.embed(&text)
         })
         .await
         .map_err(|e| RagError::Inference(e.to_string()))?
@@ -63,11 +109,11 @@ impl SharedEmbeddingEngine {
     pub async fn embed_batch(self: &Arc<Self>, texts: Vec<String>) -> Result<Vec<Vec<f32>>, RagError> {
         let shared = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let mut engine = shared
+            let mut state = shared
                 .inner
                 .lock()
                 .map_err(|_| RagError::Inference("embedding engine mutex poisoned".to_string()))?;
-            engine.embed_batch(&texts)
+            state.get_or_load()?.embed_batch(&texts)
         })
         .await
         .map_err(|e| RagError::Inference(e.to_string()))?
@@ -211,7 +257,7 @@ pub async fn build_context(
 /// rather than leaving it stuck `processing`.
 pub async fn ingest_document(
     db: &Db,
-    llm: &Arc<LlmEngine>,
+    llm: &Arc<ChatEngine>,
     embedder: &Arc<SharedEmbeddingEngine>,
     document_id: &str,
     filename: &str,
@@ -232,7 +278,7 @@ pub async fn ingest_document(
 
 async fn run_ingestion(
     db: &Db,
-    llm: &Arc<LlmEngine>,
+    llm: &Arc<ChatEngine>,
     embedder: &Arc<SharedEmbeddingEngine>,
     document_id: &str,
     filename: &str,
@@ -259,13 +305,28 @@ async fn run_ingestion(
 
     // Configurable via `/config`'s extraction prompt editor; falls back to
     // `ingest::CHUNK_PROMPT` when unset (see `db::get_config`).
-    let extraction_prompt = db.get_config().await?.extraction_prompt;
+    let config = db.get_config().await?;
+    let extraction_prompt = config.extraction_prompt.clone();
+    // Ingestion runs one LLM call per chunk, so it honours the same backend
+    // selection as chat — otherwise choosing a cloud model would still leave
+    // document extraction on the local one, which is both surprising and
+    // inconsistent with what `/config` says is in use.
+    let backend = Backend::from_config(
+        &config.llm_backend,
+        &config.openrouter_api_key,
+        &config.openrouter_model,
+    );
+    tracing::info!(
+        backend = %backend.label(),
+        chunks = chunks.len(),
+        "starting document ingestion"
+    );
 
     let mut chunk_summaries = Vec::with_capacity(chunks.len());
     let mut all_keywords: Vec<String> = Vec::new();
     for (idx, chunk) in chunks.iter().enumerate() {
         let extraction =
-            ingest::extract_chunk_metadata(llm, chunk, Some(&extraction_prompt)).await;
+            ingest::extract_chunk_metadata(llm, &backend, chunk, Some(&extraction_prompt)).await;
         let embedding = embedder.embed(chunk.clone()).await?;
         db.insert_chunk(
             document_id,
@@ -289,7 +350,7 @@ async fn run_ingestion(
         });
     }
 
-    let doc_extraction = ingest::extract_document_metadata(llm, &chunk_summaries).await;
+    let doc_extraction = ingest::extract_document_metadata(llm, &backend, &chunk_summaries).await;
     for kw in doc_extraction.keywords {
         if !all_keywords.contains(&kw) {
             all_keywords.push(kw);

@@ -66,7 +66,7 @@ CREATE TABLE voices (
 );
 
 INSERT OR IGNORE INTO app_config (key, value) VALUES
-    ('system_prompt', 'You are Fatih, a helpful voice assistant.'),
+    ('system_prompt', 'You are a helpful voice assistant.'),
     ('tts_voice', 'M1'),
     ('idle_timeout_seconds', '9'),
     ('wake_threshold', '0.6'),

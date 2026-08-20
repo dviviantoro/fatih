@@ -1,10 +1,13 @@
-# PRD.md — Fatih: Offline Voice Assistant Robot
+# PRD.md — Offline Voice Assistant Robot Platform
 
 ## 1. Vision
 
 A voice-first assistant that lives entirely on-device (Jetson Orin Nano
-Super), wakes on its name ("Fatih"), listens, reasons over both general
-knowledge and a personal knowledge base, and replies out loud — with
+Super), wakes on a configured wake phrase (this deployment's is "Roger";
+retrainable/switchable per-deployment via `/config`'s wake-word model
+picker — see `README.md`'s "Custom wake-word model" section), listens,
+reasons over both general knowledge and a personal knowledge base,
+and replies out loud — with
 latency and naturalness close enough to a real conversation that the
 turn-taking doesn't feel like using a walkie-talkie.
 

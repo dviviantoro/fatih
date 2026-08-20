@@ -32,6 +32,11 @@ pub fn route_llama_logs_to_tracing() {
 pub enum LlmError {
     #[error("llama.cpp backend error: {0}")]
     Backend(String),
+    /// A failure from the cloud backend. Kept distinct from [`Self::Backend`]
+    /// so an OpenRouter problem isn't reported to the user as a llama.cpp one
+    /// — this string is shown verbatim by `/config`'s "Test connection".
+    #[error("{0}")]
+    Cloud(String),
     #[error("failed to load model: {0}")]
     ModelLoad(String),
     #[error("failed to create context: {0}")]
@@ -52,6 +57,18 @@ pub struct GenerationConfig {
     pub seed: u32,
     pub temperature: f32,
     pub top_p: f32,
+    /// Penalty applied to tokens seen in the last [`Self::repeat_last_n`]
+    /// tokens. `1.0` disables it.
+    ///
+    /// **Not optional in practice.** Without a penalty this model reliably
+    /// falls into a degenerate loop on rigidly-schema'd output — document
+    /// ingestion was observed emitting
+    /// `{"text": "INT8", "label": "MONEY"}` over and over until it hit the
+    /// token cap, producing JSON that never closed, so *every* chunk's
+    /// metadata was discarded after paying full generation cost for it.
+    pub repeat_penalty: f32,
+    /// How many recent tokens the penalty considers.
+    pub repeat_last_n: i32,
 }
 
 impl Default for GenerationConfig {
@@ -61,6 +78,28 @@ impl Default for GenerationConfig {
             seed: 1234,
             temperature: 0.7,
             top_p: 0.9,
+            repeat_penalty: 1.1,
+            repeat_last_n: 64,
+        }
+    }
+}
+
+impl GenerationConfig {
+    /// Tuned for structured JSON extraction (document ingestion): a stronger
+    /// repetition penalty over a longer window, and a much lower token cap.
+    ///
+    /// The cap matters because it bounds the damage of a runaway generation:
+    /// the extraction schema needs ~150-200 tokens, so 512 only ever bought
+    /// more garbage. Lower temperature because this is a parsing task, not a
+    /// creative one.
+    pub fn for_json_extraction() -> Self {
+        Self {
+            max_tokens: 320,
+            temperature: 0.2,
+            top_p: 0.9,
+            repeat_penalty: 1.25,
+            repeat_last_n: 256,
+            ..Self::default()
         }
     }
 }
@@ -222,7 +261,7 @@ impl LlmEngine {
         // past that point.
         let mut batch = LlamaBatch::new(n_ctx as usize, 1);
         let last_index = (tokens_list.len() - 1) as i32;
-        for (i, token) in (0_i32..).zip(tokens_list.into_iter()) {
+        for (i, token) in (0_i32..).zip(tokens_list) {
             let is_last = i == last_index;
             batch
                 .add(token, i, &[0], is_last)
@@ -234,7 +273,12 @@ impl LlmEngine {
         let mut n_cur = batch.n_tokens();
         let n_len = n_cur + config.max_tokens;
         let mut decoder = encoding_rs::UTF_8.new_decoder();
+        // Penalties run first, on raw logits, before temperature/top-p
+        // reshape the distribution — matching llama.cpp's own default chain
+        // order. See `GenerationConfig::repeat_penalty` for why this is not
+        // optional.
         let mut sampler = LlamaSampler::chain_simple([
+            LlamaSampler::penalties(config.repeat_last_n, config.repeat_penalty, 0.0, 0.0),
             LlamaSampler::temp(config.temperature),
             LlamaSampler::top_p(config.top_p, 1),
             LlamaSampler::dist(config.seed),
@@ -268,5 +312,190 @@ impl LlmEngine {
         }
 
         Ok(())
+    }
+}
+
+pub mod openrouter;
+
+pub use openrouter::{OpenRouterClient, OpenRouterModel};
+
+/// Conservative prompt budget assumed for cloud models, in tokens.
+///
+/// Local models report an exact `n_ctx`; OpenRouter serves hundreds of models
+/// whose windows range from a few thousand to a few hundred thousand tokens,
+/// and the one in use can change between turns. Rather than track each
+/// model's limit, budget for a window every serious model exceeds — history
+/// is already bounded by `conversation_memory_turns` and retrieval by
+/// `rag_chunk_top_k`, so this ceiling is rarely the binding constraint.
+const CLOUD_PROMPT_BUDGET: i32 = 8192;
+
+/// Characters per token used to estimate cloud prompt size. Deliberately
+/// pessimistic (real English averages nearer 4) so the estimate errs toward
+/// trimming a turn early rather than having the provider reject it.
+const CLOUD_CHARS_PER_TOKEN: i32 = 3;
+
+/// Which engine answers a given turn.
+///
+/// `Local` is the default and the only one that needs no network. See
+/// [`openrouter`] for what selecting the cloud backend implies.
+#[derive(Debug, Clone)]
+pub enum Backend {
+    Local,
+    OpenRouter { api_key: String, model: String },
+}
+
+impl Backend {
+    /// Resolves the stored `/config` values into a backend.
+    ///
+    /// Selecting "online" without both an API key and a model resolves back
+    /// to [`Backend::Local`] with a warning rather than failing: a
+    /// half-configured cloud backend should leave a working robot, not a mute
+    /// one. `/config`'s "Test connection" button is where a bad setup is
+    /// meant to surface.
+    pub fn from_config(kind: &str, api_key: &str, model: &str) -> Self {
+        if !kind.eq_ignore_ascii_case("openrouter") {
+            return Backend::Local;
+        }
+        if api_key.trim().is_empty() || model.trim().is_empty() {
+            tracing::warn!(
+                has_key = !api_key.trim().is_empty(),
+                has_model = !model.trim().is_empty(),
+                "llm_backend is set to openrouter but the API key or model is missing — \
+                 falling back to the local model. Fix this in /config."
+            );
+            return Backend::Local;
+        }
+        Backend::OpenRouter {
+            api_key: api_key.to_string(),
+            model: model.to_string(),
+        }
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        matches!(self, Backend::OpenRouter { .. })
+    }
+
+    /// Short label for logs and `/monitor`-style status, never including the key.
+    pub fn label(&self) -> String {
+        match self {
+            Backend::Local => "local".to_string(),
+            Backend::OpenRouter { model, .. } => format!("openrouter:{model}"),
+        }
+    }
+}
+
+/// Dispatches chat generation to whichever backend a turn selected, so
+/// callers (`api::routes::chat`, `orchestrator`, `rag::ingest`) don't each
+/// need to branch on it.
+///
+/// The local engine is always loaded — switching to the cloud backend does
+/// not unload it, both so switching back is instant and because model loading
+/// is not hot-reloadable anyway (CLAUDE.md).
+pub struct ChatEngine {
+    local: Arc<LlmEngine>,
+    cloud: OpenRouterClient,
+}
+
+impl ChatEngine {
+    pub fn new(local: Arc<LlmEngine>) -> Self {
+        Self {
+            local,
+            cloud: OpenRouterClient::new(),
+        }
+    }
+
+    /// The local engine, for the few places that are inherently local-only
+    /// (token counting against the real tokenizer, `n_ctx` reporting).
+    pub fn local(&self) -> &Arc<LlmEngine> {
+        &self.local
+    }
+
+    pub fn openrouter(&self) -> &OpenRouterClient {
+        &self.cloud
+    }
+
+    /// Streams assistant text pieces. Identical channel shape for both
+    /// backends, so sentence chunking and TTS handoff are unchanged.
+    pub fn generate_chat_stream(
+        &self,
+        backend: &Backend,
+        messages: &[ChatMessage],
+        config: GenerationConfig,
+    ) -> Result<mpsc::Receiver<Result<String, LlmError>>, LlmError> {
+        match backend {
+            Backend::Local => self.local.generate_chat_stream(messages, config),
+            Backend::OpenRouter { api_key, model } => {
+                Ok(self.cloud.chat_stream(api_key, model, messages, config))
+            }
+        }
+    }
+
+    /// Tokens available for the prompt once `max_tokens` of reply are
+    /// reserved — the trimming loops' budget.
+    pub fn prompt_budget(&self, backend: &Backend, max_tokens: i32) -> i32 {
+        match backend {
+            Backend::Local => self.local.n_ctx() as i32 - max_tokens,
+            Backend::OpenRouter { .. } => CLOUD_PROMPT_BUDGET - max_tokens,
+        }
+    }
+
+    /// Size of `messages` in tokens: exact for the local model (its own
+    /// tokenizer over its own chat template), estimated for cloud models,
+    /// whose tokenizer we neither have nor can assume.
+    pub fn count_prompt_tokens(
+        &self,
+        backend: &Backend,
+        messages: &[ChatMessage],
+    ) -> Result<i32, LlmError> {
+        match backend {
+            Backend::Local => {
+                let prompt = self.local.format_chat_prompt(messages)?;
+                Ok(self.local.count_tokens(&prompt)? as i32)
+            }
+            Backend::OpenRouter { .. } => {
+                let chars: usize = messages
+                    .iter()
+                    .map(|m| m.content.len() + m.role.len() + 4)
+                    .sum();
+                Ok(chars as i32 / CLOUD_CHARS_PER_TOKEN)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+
+    #[test]
+    fn local_is_the_default_for_anything_but_openrouter() {
+        assert!(!Backend::from_config("local", "k", "m").is_cloud());
+        assert!(!Backend::from_config("", "k", "m").is_cloud());
+        assert!(!Backend::from_config("something-else", "k", "m").is_cloud());
+    }
+
+    #[test]
+    fn openrouter_selected_with_key_and_model_is_cloud() {
+        let b = Backend::from_config("openrouter", "sk-or-123", "anthropic/claude-3.5-sonnet");
+        assert!(b.is_cloud());
+        assert_eq!(b.label(), "openrouter:anthropic/claude-3.5-sonnet");
+    }
+
+    #[test]
+    fn kind_match_is_case_insensitive() {
+        assert!(Backend::from_config("OpenRouter", "k", "m").is_cloud());
+    }
+
+    #[test]
+    fn half_configured_cloud_falls_back_to_local() {
+        assert!(!Backend::from_config("openrouter", "", "m").is_cloud());
+        assert!(!Backend::from_config("openrouter", "k", "").is_cloud());
+        assert!(!Backend::from_config("openrouter", "   ", "m").is_cloud());
+    }
+
+    #[test]
+    fn label_never_contains_the_api_key() {
+        let b = Backend::from_config("openrouter", "sk-or-supersecret", "a/b");
+        assert!(!b.label().contains("supersecret"));
     }
 }
