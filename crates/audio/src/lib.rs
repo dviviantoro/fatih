@@ -205,7 +205,19 @@ pub struct MicStream {
     /// When set, captured frames are dropped at the cpal callback instead of
     /// being pushed to `rx` — see [`MicStream::set_muted`].
     muted: Arc<std::sync::atomic::AtomicBool>,
+    /// Digital input gain applied at capture time — see [`MicStream::set_gain`].
+    gain_bits: Arc<std::sync::atomic::AtomicU32>,
 }
+
+/// Input gain is clamped to `[0.0, MAX_INPUT_GAIN]`. The ceiling is generous
+/// to leave room for a genuinely quiet mic, but **the useful range for this
+/// deployment's hardware is near 1.0** — see `db::AppConfig::mic_gain` for
+/// the measured levels and for the two concrete ways over-gaining breaks
+/// the pipeline (clipped speech transcribing as `[BLANK_AUDIO]`, and an
+/// amplified noise floor defeating VAD end-of-utterance detection).
+/// Exposed as a tunable rather than hardcoded via `/config`'s "Microphone
+/// gain" field.
+const MAX_INPUT_GAIN: f32 = 30.0;
 
 /// Which physical devices to open, by case-insensitive substring of the
 /// device name (`None` / empty = whatever the system calls default).
@@ -365,11 +377,21 @@ impl MicStream {
         let (data_tx, data_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<f32>>();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gain_bits = Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits()));
 
         let selection = selection.clone();
         let thread_muted = Arc::clone(&muted);
+        let thread_gain = Arc::clone(&gain_bits);
         let handle = std::thread::spawn(move || {
-            mic_thread(frame_samples, data_tx, stop_rx, ready_tx, &selection, thread_muted);
+            mic_thread(
+                frame_samples,
+                data_tx,
+                stop_rx,
+                ready_tx,
+                &selection,
+                thread_muted,
+                thread_gain,
+            );
         });
 
         ready_rx.recv().map_err(|_| AudioError::WorkerGone)??;
@@ -379,6 +401,7 @@ impl MicStream {
             stop_tx: Some(stop_tx),
             handle: Some(handle),
             muted,
+            gain_bits,
         })
     }
 
@@ -400,6 +423,15 @@ impl MicStream {
         self.muted
             .store(muted, std::sync::atomic::Ordering::Relaxed);
     }
+
+    /// Sets digital input gain (1.0 = unchanged), applied at the cpal
+    /// callback to every frame captured from then on. See `MAX_INPUT_GAIN`
+    /// for why the ceiling is so high.
+    pub fn set_gain(&self, gain: f32) {
+        let clamped = gain.clamp(0.0, MAX_INPUT_GAIN);
+        self.gain_bits
+            .store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl Drop for MicStream {
@@ -413,32 +445,22 @@ impl Drop for MicStream {
     }
 }
 
-fn mic_thread(
+/// One attempt at opening the input device end-to-end: select device, read
+/// its native config, build (not yet play) the stream. Split out of
+/// `mic_thread` so that function can retry the whole sequence — see its doc
+/// comment for why a single attempt isn't reliable on this board.
+fn try_build_input_stream(
     frame_samples: usize,
-    tx: tokio::sync::mpsc::UnboundedSender<Vec<f32>>,
-    stop_rx: std::sync::mpsc::Receiver<()>,
-    ready_tx: std::sync::mpsc::Sender<Result<(), AudioError>>,
+    tx: &tokio::sync::mpsc::UnboundedSender<Vec<f32>>,
     selection: &DeviceSelection,
-    muted: Arc<std::sync::atomic::AtomicBool>,
-) {
+    muted: &Arc<std::sync::atomic::AtomicBool>,
+    gain_bits: &Arc<std::sync::atomic::AtomicU32>,
+) -> Result<cpal::Stream, AudioError> {
     let host = cpal::default_host();
-    let device = match select_input_device(&host, selection) {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = ready_tx.send(Err(e));
-            return;
-        }
-    };
-    let supported_config = match device
+    let device = select_input_device(&host, selection)?;
+    let supported_config = device
         .default_input_config()
-        .map_err(|e| AudioError::NoInputConfig(e.to_string()))
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = ready_tx.send(Err(e));
-            return;
-        }
-    };
+        .map_err(|e| AudioError::NoInputConfig(e.to_string()))?;
 
     let sample_format = supported_config.sample_format();
     let stream_config: cpal::StreamConfig = supported_config.into();
@@ -456,14 +478,16 @@ fn mic_thread(
         cpal::SampleFormat::F32 => {
             let pending = Arc::clone(&pending);
             let tx = tx.clone();
-            let muted = Arc::clone(&muted);
+            let muted = Arc::clone(muted);
+            let gain_bits = Arc::clone(gain_bits);
             device.build_input_stream(
                 stream_config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
                     if muted.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
-                    on_input(&pending, &tx, data, channels, frame_samples);
+                    let gain = f32::from_bits(gain_bits.load(std::sync::atomic::Ordering::Relaxed));
+                    on_input(&pending, &tx, data, channels, frame_samples, gain);
                 },
                 err_fn,
                 None,
@@ -472,7 +496,8 @@ fn mic_thread(
         cpal::SampleFormat::I16 => {
             let pending = Arc::clone(&pending);
             let tx = tx.clone();
-            let muted = Arc::clone(&muted);
+            let muted = Arc::clone(muted);
+            let gain_bits = Arc::clone(gain_bits);
             device.build_input_stream(
                 stream_config,
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
@@ -483,26 +508,64 @@ fn mic_thread(
                         .iter()
                         .map(|s| f32::from(*s) / f32::from(i16::MAX))
                         .collect();
-                    on_input(&pending, &tx, &converted, channels, frame_samples);
+                    let gain = f32::from_bits(gain_bits.load(std::sync::atomic::Ordering::Relaxed));
+                    on_input(&pending, &tx, &converted, channels, frame_samples, gain);
                 },
                 err_fn,
                 None,
             )
         }
         other => {
-            let _ = ready_tx.send(Err(AudioError::BuildStream(format!(
+            return Err(AudioError::BuildStream(format!(
                 "unsupported input sample format: {other:?}"
-            ))));
-            return;
+            )));
         }
     };
 
-    let stream = match build_result.map_err(|e| AudioError::BuildStream(e.to_string())) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = ready_tx.send(Err(e));
-            return;
+    build_result.map_err(|e| AudioError::BuildStream(e.to_string()))
+}
+
+fn mic_thread(
+    frame_samples: usize,
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<f32>>,
+    stop_rx: std::sync::mpsc::Receiver<()>,
+    ready_tx: std::sync::mpsc::Sender<Result<(), AudioError>>,
+    selection: &DeviceSelection,
+    muted: Arc<std::sync::atomic::AtomicBool>,
+    gain_bits: Arc<std::sync::atomic::AtomicU32>,
+) {
+    // A USB audio device this board uses isn't always ready for a new
+    // capture stream the instant a previous process releases it —
+    // `snd_pcm_hw_params` can fail with "No such device or address" for
+    // roughly a second, then succeed with nothing else changed (reproduced:
+    // a plain `arecord` against the same device right after this failure
+    // worked immediately). Without a retry, that transient is
+    // indistinguishable from "no mic attached" to the caller (`main.rs`
+    // logs exactly that and permanently disables the hands-free loop for
+    // the rest of the process's life) — a much worse failure mode than a
+    // short, bounded startup delay.
+    const MAX_ATTEMPTS: u32 = 5;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+    let mut last_err = AudioError::NoInputDevice;
+    let mut opened = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match try_build_input_stream(frame_samples, &tx, selection, &muted, &gain_bits) {
+            Ok(s) => {
+                opened = Some(s);
+                break;
+            }
+            Err(e) => {
+                if attempt < MAX_ATTEMPTS {
+                    tracing::debug!(attempt, error = %e, "mic stream open failed, retrying");
+                    std::thread::sleep(RETRY_DELAY);
+                }
+                last_err = e;
+            }
         }
+    }
+    let Some(stream) = opened else {
+        let _ = ready_tx.send(Err(last_err));
+        return;
     };
 
     if let Err(e) = stream.play().map_err(|e| AudioError::StartStream(e.to_string())) {
@@ -526,8 +589,20 @@ fn on_input(
     data: &[f32],
     channels: u16,
     frame_samples: usize,
+    gain: f32,
 ) {
-    let mono = downmix_to_mono(data, channels);
+    let mut mono = downmix_to_mono(data, channels);
+    // Applied post-downmix (mathematically identical to pre-downmix for a
+    // linear scalar, cheaper on the smaller mono buffer). Clamped to
+    // [-1.0, 1.0] — the format every downstream consumer (VAD, the
+    // wake-word ONNX classifier, whisper) expects; without this, gain above
+    // ~1x on an already-loud frame would silently wrap on the later i16
+    // conversion instead of clipping normally.
+    if gain != 1.0 {
+        for s in &mut mono {
+            *s = (*s * gain).clamp(-1.0, 1.0);
+        }
+    }
     let Ok(mut assembler) = pending.lock() else {
         return;
     };

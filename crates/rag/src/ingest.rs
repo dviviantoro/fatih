@@ -44,11 +44,16 @@ commentary) matching exactly this schema: {\"summary\": string, \"topics\": [str
 document. \"topics\" is 2-3 short high-level theme tags. \"keywords\" is 4-8 specific key terms \
 or short phrases representative of the whole document.";
 
+/// `seed` exists so a retry is not a no-op: `GenerationConfig`'s seed is fixed
+/// (1234) for reproducibility, so re-running an identical prompt reproduces
+/// the identical unparseable output. Varying it is what makes the second
+/// attempt in `extract_chunk_metadata` worth making.
 async fn run_json_extraction(
     llm: &Arc<ChatEngine>,
     backend: &Backend,
     system_prompt: &str,
     input: &str,
+    seed: u32,
 ) -> Result<String, RagError> {
     let messages = [
         ChatMessage {
@@ -61,7 +66,14 @@ async fn run_json_extraction(
         },
     ];
     let mut rx = llm
-        .generate_chat_stream(backend, &messages, GenerationConfig::for_json_extraction())
+        .generate_chat_stream(
+            backend,
+            &messages,
+            GenerationConfig {
+                seed,
+                ..GenerationConfig::for_json_extraction()
+            },
+        )
         .map_err(|e| RagError::Llm(e.to_string()))?;
 
     let mut full = String::new();
@@ -252,31 +264,44 @@ pub async fn extract_chunk_metadata(
         .filter(|s| !s.is_empty())
         .unwrap_or(CHUNK_PROMPT);
     let truncated: String = chunk_text.chars().take(4000).collect();
-    match run_json_extraction(llm, backend, prompt, &truncated).await {
-        Ok(raw) => match parse_extraction::<ChunkExtraction>(&raw) {
-            Some(extraction) => extraction,
-            None => {
-                tracing::warn!(
-                    raw = %raw.chars().take(400).collect::<String>(),
-                    "failed to parse chunk metadata JSON from LLM; using empty metadata"
-                );
-                ChunkExtraction {
-                    entities: Vec::new(),
-                    topics: Vec::new(),
-                    keywords: Vec::new(),
-                    summary: String::new(),
+
+    // Retried once, because the failure is usually a *sampling* accident, not
+    // an impossible request: the model over-generates keywords, runs into
+    // `for_json_extraction`'s token cap, and emits JSON that never closes.
+    // A second attempt at a different seed usually lands. Ingestion is a
+    // background one-off, so one extra call is cheap — and the alternative is
+    // a chunk that is permanently retrieval-only, with no summary or topics
+    // in the UI. Measured 5 of 89 chunks failing before this.
+    const ATTEMPTS: u32 = 2;
+    let mut last_raw = String::new();
+    for attempt in 1..=ATTEMPTS {
+        // Different seed per attempt — see `run_json_extraction`.
+        match run_json_extraction(llm, backend, prompt, &truncated, 1234 + attempt).await {
+            Ok(raw) => {
+                if let Some(extraction) = parse_extraction::<ChunkExtraction>(&raw) {
+                    if attempt > 1 {
+                        tracing::info!(attempt, "chunk metadata extraction succeeded on retry");
+                    }
+                    return extraction;
                 }
+                last_raw = raw;
             }
-        },
-        Err(e) => {
-            tracing::warn!(error = %e, "chunk metadata extraction LLM call failed; using empty metadata");
-            ChunkExtraction {
-                entities: Vec::new(),
-                topics: Vec::new(),
-                keywords: Vec::new(),
-                summary: String::new(),
+            Err(e) => {
+                tracing::warn!(error = %e, attempt, "chunk metadata extraction LLM call failed");
             }
         }
+    }
+    tracing::warn!(
+        raw = %last_raw.chars().take(400).collect::<String>(),
+        attempts = ATTEMPTS,
+        "failed to parse chunk metadata JSON; storing empty metadata (the chunk is still \
+         retrievable, it just has no summary/topics)"
+    );
+    ChunkExtraction {
+        entities: Vec::new(),
+        topics: Vec::new(),
+        keywords: Vec::new(),
+        summary: String::new(),
     }
 }
 
@@ -289,7 +314,7 @@ pub async fn extract_document_metadata(
 ) -> DocumentExtraction {
     let joined = chunk_summaries.join("\n");
     let truncated: String = joined.chars().take(6000).collect();
-    match run_json_extraction(llm, backend, DOCUMENT_PROMPT, &truncated).await {
+    match run_json_extraction(llm, backend, DOCUMENT_PROMPT, &truncated, 1234).await {
         Ok(raw) => match parse_extraction::<DocumentExtraction>(&raw) {
             Some(extraction) => extraction,
             None => {

@@ -49,11 +49,21 @@ pub struct OpenRouterModels {
 )]
 pub async fn list_openrouter_models(
     State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<ModelsQuery>,
 ) -> Result<Json<OpenRouterModels>, ApiError> {
+    let provider = llm::CloudProvider::from_kind(q.provider.as_deref().unwrap_or("openrouter"))
+        .unwrap_or(llm::CloudProvider::OpenRouter);
+    let config = state.db.get_config().await?;
+    // Groq requires auth even to list models; OpenRouter does not, so an
+    // empty key there still returns the public catalogue.
+    let api_key = match provider {
+        llm::CloudProvider::Groq => config.groq_api_key.clone(),
+        llm::CloudProvider::OpenRouter => config.openrouter_api_key.clone(),
+    };
     let models = state
         .llm
         .openrouter()
-        .list_models()
+        .list_models(provider, &api_key)
         .await
         .map_err(|e| ApiError::BadGateway(e.to_string()))?;
 
@@ -80,9 +90,21 @@ pub struct TestRequest {
     /// receive it back from the server.
     #[serde(default)]
     pub api_key: Option<String>,
-    /// Model to test. Omit to use the saved `openrouter_model`.
+    /// Model to test. Omit to use the provider's saved model.
     #[serde(default)]
     pub model: Option<String>,
+    /// Which cloud service to test: `"openrouter"` (default) or `"groq"`.
+    /// Sent by the page so a provider can be verified before it is saved.
+    #[serde(default)]
+    pub provider: Option<String>,
+}
+
+/// Query for `GET /api/openrouter/models`.
+#[derive(Debug, serde::Deserialize)]
+pub struct ModelsQuery {
+    /// `"openrouter"` (default) or `"groq"`.
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -113,19 +135,32 @@ pub async fn test_openrouter(
 ) -> Result<Json<TestResponse>, ApiError> {
     let config = state.db.get_config().await?;
 
+    // Default to OpenRouter so an older client that sends no provider keeps
+    // behaving exactly as before.
+    let provider = llm::CloudProvider::from_kind(
+        req.provider.as_deref().unwrap_or("openrouter"),
+    )
+    .unwrap_or(llm::CloudProvider::OpenRouter);
+    let (stored_key, stored_model) = match provider {
+        llm::CloudProvider::Groq => (&config.groq_api_key, &config.groq_model),
+        llm::CloudProvider::OpenRouter => {
+            (&config.openrouter_api_key, &config.openrouter_model)
+        }
+    };
+
     let api_key = req
         .api_key
         .as_deref()
         .map(str::trim)
         .filter(|k| !k.is_empty())
-        .unwrap_or(&config.openrouter_api_key)
+        .unwrap_or(stored_key)
         .to_string();
     let model = req
         .model
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty())
-        .unwrap_or(&config.openrouter_model)
+        .unwrap_or(stored_model)
         .to_string();
 
     if api_key.trim().is_empty() {
@@ -141,9 +176,9 @@ pub async fn test_openrouter(
         }));
     }
 
-    match state.llm.openrouter().test(&api_key, &model).await {
+    match state.llm.openrouter().test(provider, &api_key, &model).await {
         Ok(reply) => {
-            tracing::info!(model = %model, "OpenRouter connection test succeeded");
+            tracing::info!(provider = provider.name(), model = %model, "cloud connection test succeeded");
             Ok(Json(TestResponse {
                 ok: true,
                 message: format!("Connected. {model} replied: \"{reply}\""),
@@ -204,7 +239,12 @@ pub async fn list_tts_models(State(state): State<AppState>) -> Json<TtsModels> {
 
     // Best-effort: with no internet the curated list alone is still useful,
     // so a catalogue failure must not fail the request.
-    if let Ok(catalogue) = state.llm.openrouter().list_models().await {
+    if let Ok(catalogue) = state
+        .llm
+        .openrouter()
+        .list_models(llm::CloudProvider::OpenRouter, "")
+        .await
+    {
         for m in catalogue {
             if !m.output_modalities.iter().any(|x| x == "audio") {
                 continue;

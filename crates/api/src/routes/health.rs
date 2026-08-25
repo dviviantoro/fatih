@@ -10,6 +10,21 @@ pub struct Health {
     pub status: String,
     pub state: String,
     pub models_loaded: bool,
+    /// Device the local text-to-speech engine actually loaded on. Reports
+    /// `"cpu"` when a requested GPU load failed and fell back — worth
+    /// surfacing because that fallback costs ~12x per sentence and is
+    /// otherwise only visible in the startup log.
+    pub tts_device: String,
+    /// Set when [`Self::tts_device`] disagrees with what `/config` asked for,
+    /// so a UI can explain the slowdown rather than leaving it a mystery.
+    pub tts_degraded: bool,
+    /// Whether the RAG embedding model is resident right now.
+    ///
+    /// It loads on the first knowledge-base query and is dropped again after
+    /// `rag_idle_unload_seconds` unused, so unlike every other stage its
+    /// ~450MB comes and goes during a run — the Memory tab would otherwise
+    /// have no way to say whether that row is currently costing anything.
+    pub rag_embedder_loaded: bool,
 }
 
 #[utoipa::path(
@@ -18,13 +33,25 @@ pub struct Health {
     tag = "system",
     responses((status = 200, description = "OK", body = Health))
 )]
-pub async fn get_health(State(_state): State<AppState>) -> Json<Health> {
+pub async fn get_health(State(state): State<AppState>) -> Json<Health> {
+    // A failed config read must not fail the health check — assume the
+    // configured device matches, so we only ever report degradation we are
+    // sure about.
+    let requested = state
+        .db
+        .get_config()
+        .await
+        .map(|c| c.tts_device)
+        .unwrap_or_else(|_| state.tts_device_in_use.to_string());
     // The server cannot finish starting up without the LLM loaded (see main.rs),
     // so by the time this handler is reachable it's always true.
     Json(Health {
         status: "ok".to_string(),
         state: "idle_listening".to_string(),
         models_loaded: true,
+        tts_device: state.tts_device_in_use.to_string(),
+        tts_degraded: requested != state.tts_device_in_use,
+        rag_embedder_loaded: state.embedder.is_loaded(),
     })
 }
 

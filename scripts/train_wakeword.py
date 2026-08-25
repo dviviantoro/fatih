@@ -33,11 +33,33 @@ status without scraping free-form log text:
     RESULT|ERROR|<message>
 """
 import argparse
+import os
 import random
 import subprocess
 import sys
 import wave
 from pathlib import Path
+
+# torch's aarch64 CPU wheel bundles its own libopenblas.so.0 (built with
+# `sbgemm_`) right next to libtorch_cpu.so, expecting its RUNPATH ($ORIGIN)
+# to find it. But LD_LIBRARY_PATH is consulted before RUNPATH, and this
+# project's CUDA/cuDNN setup put /usr/lib/aarch64-linux-gnu on it (see
+# ~/.bashrc) — which has an older system libopenblas.so.0 (apt's
+# libopenblas0, 0.3.20) that's missing `sbgemm_`. Net effect: `import torch`
+# dies with "undefined symbol: sbgemm_" unless the venv's own copy is put
+# first. LD_LIBRARY_PATH is only read at process start, so this can't be
+# fixed by mutating os.environ post-import — it has to re-exec once, before
+# anything (numpy included) has a chance to import torch.
+if os.environ.get("_WAKEWORD_TRAIN_RELAUNCHED") != "1":
+    _torch_lib_dirs = sorted((Path(__file__).resolve().parent / ".venv").glob(
+        "lib/python3.*/site-packages/torch/lib"
+    ))
+    if _torch_lib_dirs:
+        os.environ["LD_LIBRARY_PATH"] = "{}:{}".format(
+            _torch_lib_dirs[0], os.environ.get("LD_LIBRARY_PATH", "")
+        )
+        os.environ["_WAKEWORD_TRAIN_RELAUNCHED"] = "1"
+        os.execv(sys.executable, [sys.executable] + sys.argv)
 
 import numpy as np
 
@@ -419,8 +441,8 @@ def main():
 
     from openwakeword.utils import AudioFeatures
     features = AudioFeatures(
-        melspec_onnx_model_path=str(WAKEWORD_ASSETS / "melspectrogram.onnx"),
-        embedding_onnx_model_path=str(WAKEWORD_ASSETS / "embedding_model.onnx"),
+        melspec_model_path=str(WAKEWORD_ASSETS / "melspectrogram.onnx"),
+        embedding_model_path=str(WAKEWORD_ASSETS / "embedding_model.onnx"),
         sr=SR,
     )
 

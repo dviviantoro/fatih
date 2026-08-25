@@ -20,7 +20,25 @@ fn prefer_cuda(builder: SessionBuilder) -> SessionBuilder {
         return builder;
     }
     builder
-        .with_execution_providers([ort::ep::CUDA::default().build()])
+        .with_execution_providers([ort::ep::CUDA::default()
+            // ORT's CUDA arena grows greedily and never gives memory back;
+            // on this shared 7.4GB CPU/GPU pool that starves llama.cpp. See
+            // `tts`'s `CUDA_ARENA_LIMIT_BYTES` for the crash this prevents.
+            // This engine loads lazily (first knowledge-base use), so an
+            // unbounded arena here would also make memory pressure appear
+            // mid-conversation rather than at startup.
+            //
+            // **Must exceed the model's own weights.** ORT allocates a
+            // session's initializers *through this arena*, and the model is
+            // ~448MB on disk (~384MB of device initializers, dominated by the
+            // 250k x 384 multilingual embedding matrix). The previous 256MB
+            // ceiling was therefore unsatisfiable no matter how much VRAM was
+            // free: the GPU load failed every time and silently fell back to
+            // the CPU, which is where "insufficient GPU memory" in the log
+            // actually came from. 512MB matches `tts`.
+            .with_memory_limit(512 * 1024 * 1024)
+            .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
+            .build()])
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e.message(), "CUDA execution provider unavailable, using CPU");
             e.recover()
@@ -35,9 +53,13 @@ fn prefer_cuda(builder: SessionBuilder) -> SessionBuilder {
 /// That would otherwise permanently fail document ingestion instead of the
 /// documented "just slower on CPU" degradation, so retry once on a plain
 /// CPU-only builder before giving up.
-fn load_session(model_path: &Path) -> Result<Session, RagError> {
-    let cpu_only = std::env::var_os("ROBOT_ONNX_CPU_ONLY").is_some();
-    let mut builder = prefer_cuda(Session::builder().map_err(|e| RagError::ModelLoad(e.to_string()))?);
+///
+/// `use_gpu = false` skips the CUDA execution provider entirely — `/config`'s
+/// "Compute device" for retrieval, same knob as `tts::TtsEngine::load_on`.
+fn load_session(model_path: &Path, use_gpu: bool) -> Result<Session, RagError> {
+    let cpu_only = std::env::var_os("ROBOT_ONNX_CPU_ONLY").is_some() || !use_gpu;
+    let builder = Session::builder().map_err(|e| RagError::ModelLoad(e.to_string()))?;
+    let mut builder = if cpu_only { builder } else { prefer_cuda(builder) };
     match builder.commit_from_file(model_path) {
         Ok(session) => Ok(session),
         Err(e) if !cpu_only => {
@@ -67,8 +89,17 @@ pub struct EmbeddingEngine {
 }
 
 impl EmbeddingEngine {
+    /// Loads with the CUDA execution provider (falling back to CPU if it's
+    /// unavailable), matching the historical behaviour.
     pub fn load(model_path: &Path, tokenizer_path: &Path) -> Result<Self, RagError> {
-        let session = load_session(model_path)?;
+        Self::load_on(model_path, tokenizer_path, true)
+    }
+
+    /// Loads on an explicit device. `use_gpu = false` keeps the session on
+    /// the CPU execution provider — `/config`'s "Compute device" for
+    /// retrieval.
+    pub fn load_on(model_path: &Path, tokenizer_path: &Path, use_gpu: bool) -> Result<Self, RagError> {
+        let session = load_session(model_path, use_gpu)?;
         let tokenizer = Tokenizer::from_file(tokenizer_path)
             .map_err(|e| RagError::ModelLoad(format!("tokenizer load failed: {e}")))?;
         Ok(Self {

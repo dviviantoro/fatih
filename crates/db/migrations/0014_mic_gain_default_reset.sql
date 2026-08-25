@@ -1,0 +1,13 @@
+-- 0013 shipped `mic_gain` defaulting to 20.0, based on a measurement that
+-- turned out to be of *silence*, not speech: this mic's real speech already
+-- peaks at ~13821/32767 (42% of full scale) with no gain at all, verified
+-- against a known-good reference recording. At 20x that clips catastrophically
+-- into distortion (which whisper reads as [BLANK_AUDIO]), and — worse — it
+-- amplifies the ~200-peak noise floor to ~4000, so webrtc-vad sees unbroken
+-- "speech" and never finds an end-of-utterance; segments grew past
+-- IDLE_ASR_MAX_SECS (12s) and were dropped, disabling the ASR wake-phrase
+-- fallback entirely.
+--
+-- Guarded on the exact bad default so a hand-tuned value set via /config is
+-- preserved rather than stomped.
+UPDATE app_config SET value = '1.0' WHERE key = 'mic_gain' AND value = '20.0';

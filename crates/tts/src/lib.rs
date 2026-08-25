@@ -1,5 +1,6 @@
 mod chunker;
 mod config;
+mod normalize;
 pub mod openrouter;
 mod text;
 mod voice_style;
@@ -31,12 +32,38 @@ fn onnx_cpu_forced() -> bool {
     std::env::var_os("ROBOT_ONNX_CPU_ONLY").is_some()
 }
 
+/// Ceiling on GPU memory ONNX Runtime's CUDA arena may hold, per process.
+///
+/// This board shares one 7.4GB pool between CPU and GPU, and llama.cpp is
+/// already holding ~2.5GB of it (weights + KV cache). ORT's `BFCArena`
+/// grows greedily and never returns memory, so left unbounded it took
+/// `robot-server`'s RSS from 3.3GB to 4.6GB and left only ~260MB free —
+/// at which point a concurrent LLM generation aborted the whole process
+/// with `CUDA error: operation failed due to a previous error during
+/// capture` (llama.cpp's graph capture surfacing a failed allocation).
+/// 512MB is comfortably above what the four Supertonic sessions actually
+/// need while leaving llama.cpp its headroom.
+const CUDA_ARENA_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+
 fn prefer_cuda(builder: SessionBuilder) -> SessionBuilder {
     if onnx_cpu_forced() {
         return builder;
     }
     builder
-        .with_execution_providers([ort::ep::CUDA::default().build()])
+        .with_execution_providers([ort::ep::CUDA::default()
+            .with_memory_limit(CUDA_ARENA_LIMIT_BYTES)
+            // Grow by exactly what a request needs rather than doubling —
+            // the default doubling strategy is what makes the arena
+            // overshoot so badly on a shared-memory board.
+            .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
+            // cuDNN otherwise reserves a large scratch workspace so it can
+            // pick the fastest convolution algorithm. The vocoder is
+            // convolution-heavy, and on this board that reservation is a
+            // meaningful slice of the very memory that decides whether TTS
+            // gets the GPU at all. A slightly slower conv algorithm on the
+            // GPU still beats the ~12x penalty of falling back to the CPU.
+            .with_conv_max_workspace(false)
+            .build()])
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e.message(), "CUDA execution provider unavailable, using CPU");
             e.recover()
@@ -259,22 +286,28 @@ impl TtsEngine {
             self.cfgs.ttl.latent_dim,
         )?;
 
-        let total_step_array = Array::from_elem(1, total_step as f32);
+        // Everything the denoising loop does not mutate is built once, out
+        // here, alongside `style_ttl_value`. These used to be deep-cloned and
+        // re-uploaded on every single step: at 8 steps that was ~24 redundant
+        // whole-array clones plus host-to-device transfers per chunk, for
+        // tensors whose contents never change. `text_emb` in particular is the
+        // full (1, T, D) encoder output. Only `xt` (the latent being denoised)
+        // and `current_step` genuinely vary per iteration.
+        let text_emb_value =
+            Value::from_array(text_emb).map_err(|e| TtsError::Inference(e.to_string()))?;
+        let latent_mask_value =
+            Value::from_array(latent_mask).map_err(|e| TtsError::Inference(e.to_string()))?;
+        let text_mask_value2 =
+            Value::from_array(text_mask).map_err(|e| TtsError::Inference(e.to_string()))?;
+        let total_step_value = Value::from_array(Array::from_elem(1, total_step as f32))
+            .map_err(|e| TtsError::Inference(e.to_string()))?;
 
         for step in 0..total_step {
             let current_step_array = Array::from_elem(1, step as f32);
 
             let xt_value =
                 Value::from_array(xt.clone()).map_err(|e| TtsError::Inference(e.to_string()))?;
-            let text_emb_value = Value::from_array(text_emb.clone())
-                .map_err(|e| TtsError::Inference(e.to_string()))?;
-            let latent_mask_value = Value::from_array(latent_mask.clone())
-                .map_err(|e| TtsError::Inference(e.to_string()))?;
-            let text_mask_value2 = Value::from_array(text_mask.clone())
-                .map_err(|e| TtsError::Inference(e.to_string()))?;
             let current_step_value = Value::from_array(current_step_array)
-                .map_err(|e| TtsError::Inference(e.to_string()))?;
-            let total_step_value = Value::from_array(total_step_array.clone())
                 .map_err(|e| TtsError::Inference(e.to_string()))?;
 
             let vector_est_outputs = self
@@ -315,8 +348,69 @@ impl TtsEngine {
             .map_err(|e| TtsError::Inference(e.to_string()))?;
 
         let actual_len = (self.sample_rate as f32 * duration[0]) as usize;
-        Ok(wav_data[..actual_len.min(wav_data.len())].to_vec())
+        let raw = &wav_data[..actual_len.min(wav_data.len())];
+        Ok(pace_chunk(raw, self.sample_rate, text))
     }
+}
+
+/// Amplitude below which a sample counts as silence, relative to the loudest
+/// sample in the same chunk. Relative rather than absolute so a quiet voice
+/// style isn't trimmed to nothing.
+const SILENCE_FLOOR_RATIO: f32 = 0.02;
+
+/// Pause appended after a chunk that ends a sentence (`.` `!` `?` `…`).
+const SENTENCE_PAUSE_MS: usize = 300;
+/// Pause after a chunk ending mid-thought on a clause mark (`,` `;` `:` `-`).
+/// Shorter, because the voice should still sound like it is continuing.
+const CLAUSE_PAUSE_MS: usize = 120;
+/// Pause after a chunk that ends with no punctuation at all — a fragment cut
+/// off by the chunker. Just enough to avoid two words colliding.
+const FRAGMENT_PAUSE_MS: usize = 60;
+
+/// Strips the near-silence the vocoder pads onto both ends of every chunk and
+/// replaces it with a deliberate, punctuation-appropriate pause.
+///
+/// Supertonic emits roughly **0.34s of leading and 0.52s of trailing silence**
+/// per call regardless of content (measured on this deployment). That is fine
+/// for a single utterance and wrong for a streamed reply: chunks are played
+/// back-to-back, so every chunk boundary became ~0.86s of dead air — even
+/// mid-sentence, where the chunker had split on a comma. The result reads as
+/// halting and unnatural, and the leading silence also delays the first
+/// audible word by a third of a second on every single turn.
+///
+/// Trimming both ends and re-adding a pause sized by how the chunk *ends*
+/// restores ordinary phrasing: a comma gets a brief hesitation, a full stop
+/// gets a real beat, and a mid-word fragment gets almost nothing.
+fn pace_chunk(samples: &[f32], sample_rate: i32, text: &str) -> Vec<f32> {
+    let pause_ms = match text.trim_end().chars().last() {
+        Some('.') | Some('!') | Some('?') | Some('\u{2026}') => SENTENCE_PAUSE_MS,
+        Some(',') | Some(';') | Some(':') | Some('-') | Some('\u{2014}') | Some('\u{2013}') => {
+            CLAUSE_PAUSE_MS
+        }
+        _ => FRAGMENT_PAUSE_MS,
+    };
+    let pause_samples = sample_rate as usize * pause_ms / 1000;
+
+    let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    // An all-silent chunk has no speech to keep; emit just the pause rather
+    // than dividing by a zero peak.
+    if peak <= f32::EPSILON {
+        return vec![0.0; pause_samples];
+    }
+    let floor = peak * SILENCE_FLOOR_RATIO;
+    let first = samples.iter().position(|s| s.abs() > floor);
+    let Some(first) = first else {
+        return vec![0.0; pause_samples];
+    };
+    let last = samples
+        .iter()
+        .rposition(|s| s.abs() > floor)
+        .unwrap_or(samples.len() - 1);
+
+    let mut out = Vec::with_capacity(last - first + 1 + pause_samples);
+    out.extend_from_slice(&samples[first..=last]);
+    out.resize(out.len() + pause_samples, 0.0);
+    out
 }
 
 /// Thread-safe wrapper around [`TtsEngine`] for use from async handlers.

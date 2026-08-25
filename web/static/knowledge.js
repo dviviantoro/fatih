@@ -60,6 +60,7 @@
         <td class="muted">${escapeHtml(doc.created_at.slice(0, 10))}</td>
         <td>${summary}</td>
         <td>
+          <a class="btn-ghost view-btn" href="/api/documents/${doc.id}/file" target="_blank" rel="noopener">View</a>
           <button class="details-btn btn-ghost" data-id="${doc.id}" ${doc.status !== 'ready' ? 'disabled' : ''}>Details</button>
           <button class="del-btn btn-danger" data-id="${doc.id}">Delete</button>
         </td>
@@ -145,7 +146,19 @@
     if (e.target === detailOverlay) detailOverlay.classList.remove('open');
   });
 
+  /// Mirrors `routes::documents::MAX_UPLOAD_BYTES`. Checked here too so an
+  /// oversized file is rejected instantly instead of after uploading tens of
+  /// megabytes only to be refused.
+  const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
+
   async function uploadFile(file) {
+    if (file.size > MAX_UPLOAD_BYTES) {
+      alert(
+        `"${file.name}" is ${(file.size / 1048576).toFixed(1)} MB, over the ` +
+        `${MAX_UPLOAD_BYTES / 1048576} MB limit. Try splitting it into smaller documents.`
+      );
+      return;
+    }
     const form = new FormData();
     form.append('file', file);
     const res = await fetch('/api/documents', { method: 'POST', body: form });

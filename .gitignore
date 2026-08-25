@@ -6,3 +6,6 @@
 *.db-shm
 *.db-wal
 /scripts/.venv
+
+# Knowledge-graph output from the graphify tool — regenerable, not source.
+/graphify-out

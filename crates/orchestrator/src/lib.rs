@@ -118,23 +118,6 @@ pub enum State {
 /// the user had to say the wake word again just to ask their question.
 const MAX_NOISE_RETRIES: u32 = 2;
 
-/// Response length cap for the voice/hands-free pipeline specifically —
-/// well below `llm::GenerationConfig::default()`'s 512, which is shared
-/// with text chat where longer on-screen answers are fine. A spoken answer
-/// that long is a genuinely long wait; this only shortens the worst case
-/// (a verbose answer), since normal short answers already stop at EOS well
-/// before either cap.
-///
-/// Lowered from 200: a real reported wait ("finishing playback..." to
-/// "finished speaking" 33 seconds apart) traced back to a response that ran
-/// most of the way to the 200-token cap — not a bug, genuinely that much
-/// synthesized audio queued up. `system_prompt` already asks the model for
-/// "1 to 3 sentences unless more detail is asked for", but a hard cap is the
-/// only *guaranteed* bound when it doesn't stop on its own. 120 tokens is
-/// still generous for that (roughly 90 words) while keeping the worst case
-/// well under a minute of Indonesian speech.
-const VOICE_MAX_TOKENS: i32 = 120;
-
 #[derive(Debug, thiserror::Error)]
 pub enum OrchestratorError {
     #[error("audio error: {0}")]
@@ -169,6 +152,13 @@ pub trait FrameSource: Send {
     /// pipelines with the browser's own echo cancellation), so only the
     /// physical `cpal` source needs to actually implement this.
     fn set_muted(&self, _muted: bool) {}
+    /// Sets digital input gain (1.0 = unchanged, see
+    /// [`audio::MicStream::set_gain`]). Default no-op: the browser
+    /// `/ws/voice` source captures via `getUserMedia`, which the client's
+    /// own hardware/OS already gains appropriately — only the physical
+    /// `cpal` source (this project's mic hardware measured well under 2% of
+    /// full scale at normal speaking volume) needs a software boost.
+    fn set_gain(&self, _gain: f32) {}
 }
 
 impl FrameSource for MicStream {
@@ -177,6 +167,9 @@ impl FrameSource for MicStream {
     }
     fn set_muted(&self, muted: bool) {
         MicStream::set_muted(self, muted);
+    }
+    fn set_gain(&self, gain: f32) {
+        MicStream::set_gain(self, gain);
     }
 }
 
@@ -245,6 +238,71 @@ impl PlaybackSink for std::sync::Arc<PlaybackQueue> {
     }
 }
 
+/// Per-turn latency stamps, from end-of-speech to the moment sound starts.
+///
+/// **Time-to-first-audio is the number that matters**, not end-to-end: the
+/// pipeline already streams (the sentence chunker releases a chunk after ~3
+/// words and `speak_response` synthesizes inside the token loop), so the user
+/// hears the reply beginning long before it is finished. Optimizing the total
+/// optimizes something nobody waits for.
+///
+/// Every stage is measured from `speech_ended` so the numbers add up to the
+/// gap the user actually experiences. Logged on target `turn_timing`, which
+/// can be left on in normal use — one line per turn.
+#[derive(Debug, Clone, Copy)]
+struct TurnTiming {
+    speech_ended: Option<std::time::Instant>,
+    asr_done_ms: Option<u64>,
+    retrieval_done_ms: Option<u64>,
+    prompt_built_ms: Option<u64>,
+    first_token_ms: Option<u64>,
+}
+
+impl Default for TurnTiming {
+    fn default() -> Self {
+        Self {
+            speech_ended: None,
+            asr_done_ms: None,
+            retrieval_done_ms: None,
+            prompt_built_ms: None,
+            first_token_ms: None,
+        }
+    }
+}
+
+impl TurnTiming {
+    /// Starts a new turn's clock at end-of-speech — the instant the user stops
+    /// talking is when they start waiting.
+    fn begin(&mut self) {
+        *self = Self {
+            speech_ended: Some(std::time::Instant::now()),
+            ..Self::default()
+        };
+    }
+
+    fn elapsed_ms(&self) -> Option<u64> {
+        self.speech_ended.map(|t| t.elapsed().as_millis() as u64)
+    }
+
+    /// Reports the whole turn once the first audio chunk is enqueued. Silent
+    /// if `begin` was never called (e.g. a turn that started from a typed
+    /// question rather than speech).
+    fn log_first_audio(&self) {
+        let Some(total) = self.elapsed_ms() else {
+            return;
+        };
+        tracing::info!(
+            target: "turn_timing",
+            asr_ms = self.asr_done_ms,
+            retrieval_ms = self.retrieval_done_ms,
+            prompt_ms = self.prompt_built_ms,
+            first_token_ms = self.first_token_ms,
+            first_audio_ms = total,
+            "turn latency (all stamps measured from end-of-speech)"
+        );
+    }
+}
+
 #[derive(Clone)]
 pub struct WakewordPaths {
     pub melspectrogram: std::path::PathBuf,
@@ -252,6 +310,10 @@ pub struct WakewordPaths {
     pub classifier: std::path::PathBuf,
 }
 
+/// `Clone` so the hands-free supervisor can restart the loop after a
+/// recoverable failure — every field is already a handle, an `Arc`, or a
+/// plain value, so a clone shares the same engines rather than reloading any.
+#[derive(Clone)]
 pub struct OrchestratorDeps {
     pub db: Db,
     pub llm: Arc<ChatEngine>,
@@ -261,6 +323,10 @@ pub struct OrchestratorDeps {
     pub embedder: Arc<rag::SharedEmbeddingEngine>,
     pub rag_index: Arc<tokio::sync::RwLock<rag::RetrievalIndex>>,
     pub wakeword_paths: WakewordPaths,
+    /// Whether the wake-word models run on the GPU. **Normally false** — see
+    /// `wakeword::WakewordEngine::load_on` for why these 2.7MB of models are
+    /// better off on the CPU, and what breaks when they are not.
+    pub wakeword_on_gpu: bool,
     /// Optional microcontroller link. `None` when `/config`'s MCU mode is
     /// off, which is the default — everything below simply skips motion.
     pub mcu: Option<mcu::McuLink>,
@@ -268,8 +334,6 @@ pub struct OrchestratorDeps {
     /// firing a wake event (architecture.md §4: "require threshold for 2
     /// consecutive frames").
     pub wake_debounce_frames: u32,
-    pub trailing_silence_ms: u32,
-    pub min_speech_ms: u32,
     pub status_tx: Option<tokio::sync::broadcast::Sender<State>>,
     /// Filtered ASR transcript of each utterance, forwarded as soon as it's
     /// available (before generation starts) — used by the browser `/voice`
@@ -309,11 +373,21 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
     mut mic: S,
     playback: P,
 ) -> Result<(), OrchestratorError> {
-    let mut wakeword_engine = WakewordEngine::load(
+    let mut wakeword_engine = WakewordEngine::load_on(
         &deps.wakeword_paths.melspectrogram,
         &deps.wakeword_paths.embedding,
         &deps.wakeword_paths.classifier,
+        deps.wakeword_on_gpu,
     )?;
+    // Shared across every turn (both `wait_for_wake`'s VAD-backup wake-phrase
+    // path and `listen_for_utterance`'s "capture the question" path — never
+    // active at once, so one instance covers both) and retuned in place via
+    // `UtteranceSegmenter::retune` rather than rebuilt. See that method's doc
+    // comment: rebuilding on every turn was the actual cause of "the robot
+    // doesn't hear me" — a fresh `Vad` misreads its first frame as speech
+    // before its noise-floor estimate settles, which used to happen on
+    // *every single turn*, not just process startup.
+    let mut segmenter: Option<UtteranceSegmenter> = None;
 
     let mut state = State::IdleListening;
     emit_state(&deps, state);
@@ -334,6 +408,13 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
     // Re-synthesizing the ack phrase on every single wake added most of a
     // second of dead air before the robot answered.
     let mut ack_cache: Option<AckCache> = None;
+    // Separate cache: the backchannel and the wake ack are different phrases
+    // and would otherwise evict each other on every turn. A `Vec` rather than
+    // an `Option` because the backchannel picks at random from a list — each
+    // distinct phrase is synthesized once, then every later turn that draws it
+    // is free. Bounded by the number of configured phrases (10 by default),
+    // each a fraction of a second of audio.
+    let mut backchannel_cache: Vec<AckCache> = Vec::new();
     // How many times in a row `Transcribing` has come back with nothing but
     // a noise/hallucination tag ("[BLANK_AUDIO]", "[CLICK]", ...) for the
     // *current* wake. VAD segments plenty of non-speech (a click, a breath,
@@ -342,12 +423,16 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
     // time that happens made the robot bail after every stray sound instead
     // of waiting for the actual question. Reset to 0 on every fresh wake.
     let mut noise_retries: u32 = 0;
+    // Per-turn latency stamps. Reset when speech ends, reported when the
+    // first audio is enqueued — see `TurnTiming`.
+    let mut turn_timing = TurnTiming::default();
 
     loop {
         state = match state {
             State::IdleListening => {
                 let config = deps.db.get_config().await?;
                 playback.set_volume(config.speaker_volume as f32);
+                mic.set_gain(config.mic_gain as f32);
                 if config.robot_mode == "natural" {
                     // No wake gate: the next thing VAD segments *is* the
                     // question. Skips Ack too — there's nothing to
@@ -361,11 +446,8 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                 match wait_for_wake(
                     &mut mic,
                     &mut wakeword_engine,
-                    config.wake_threshold as f32,
-                    deps.wake_debounce_frames,
-                    parse_vad_mode(&config.vad_mode),
-                    &config.vocabulary_hints,
-                    &config.wake_phrase,
+                    &mut segmenter,
+                    &config,
                     &stt_backend_from(&config),
                     &deps,
                 )
@@ -405,14 +487,18 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                 let idle_timeout = Duration::from_secs(config.idle_timeout_seconds.max(1) as u64);
                 match listen_for_utterance(
                     &mut mic,
+                    &mut segmenter,
                     idle_timeout,
-                    deps.trailing_silence_ms,
-                    deps.min_speech_ms,
-                    parse_vad_mode(&config.vad_mode),
+                    config.vad_trailing_silence_ms.max(0) as u32,
+                    config.vad_min_speech_ms.max(0) as u32,
+                    &config.vad_mode,
                 )
                 .await?
                 {
                     Some(pcm16) => {
+                        // The user has stopped talking; this is the instant
+                        // they start waiting, so it anchors every other stamp.
+                        turn_timing.begin();
                         tracing::info!(
                             duration_secs = pcm16.len() as f32 / vad::SAMPLE_RATE as f32,
                             "captured audio, transcribing..."
@@ -430,6 +516,7 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
             State::Transcribing => {
                 let pcm16 = pending_utterance.take().unwrap_or_default();
                 let samples_f32 = i16_to_f32_normalized(&pcm16);
+                dump_utterance_debug("utterance", pcm16);
                 // Nobody reads the mic while ASR runs (a few hundred ms),
                 // but `MicStream`'s channel is unbounded, so frames captured
                 // during that gap would otherwise pile up unconsumed and
@@ -449,9 +536,11 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                         &stt_backend_from(&config),
                         samples_f32,
                         &config.vocabulary_hints,
+                        config.asr_temperature as f32,
                     )
                     .await?;
                 mic.set_muted(false);
+                turn_timing.asr_done_ms = turn_timing.elapsed_ms();
                 match transcription.filtered {
                     Some(text) if !text.trim().is_empty() => {
                         tracing::info!(heard = %text, "transcribed");
@@ -487,16 +576,26 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                     .unwrap_or_default();
                 tracing::info!("checking knowledge base for relevant context...");
                 let config = deps.db.get_config().await?;
-                let index_guard = deps.rag_index.read().await;
-                pending_rag_context = rag::build_context(
-                    &deps.embedder,
-                    &index_guard,
-                    config.rag_document_similarity_threshold as f32,
-                    config.rag_chunk_top_k as usize,
-                    user_text,
-                )
-                .await;
-                drop(index_guard);
+                // Only when documents exist — with an empty knowledge base
+                // retrieval returns instantly and there is no gap to cover.
+                if deps.rag_index.read().await.document_count() > 0 {
+                    play_backchannel(&deps, &playback, &config, &mut backchannel_cache).await?;
+                }
+                // Embed first, then hold the index lock only for the pure
+                // in-memory routing/retrieval — see `rag::embed_query`.
+                pending_rag_context = match rag::embed_query(&deps.embedder, user_text).await {
+                    Some(query_embedding) => {
+                        let index_guard = deps.rag_index.read().await;
+                        rag::build_context_from_embedding(
+                            &index_guard,
+                            config.rag_document_similarity_threshold as f32,
+                            config.rag_chunk_top_k as usize,
+                            &query_embedding,
+                        )
+                    }
+                    None => rag::RagContext::default(),
+                };
+                turn_timing.retrieval_done_ms = turn_timing.elapsed_ms();
                 if pending_rag_context.used_rag() {
                     tracing::info!(
                         chunks = pending_rag_context.sources.len(),
@@ -521,14 +620,15 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                 // this only shortens the worst case (verbose answers), not
                 // normal short ones, which already stop well before either
                 // cap.
-                let gen_config = GenerationConfig {
-                    max_tokens: VOICE_MAX_TOKENS,
-                    ..GenerationConfig::default()
-                };
                 // Read here rather than reusing the `IdleListening` config:
                 // that one is several awaits old by now, and this is cheap.
-                let motion_enabled =
-                    deps.mcu.is_some() && deps.db.get_config().await?.mcu_motion_from_llm;
+                let gen_cfg = deps.db.get_config().await?;
+                let gen_config = GenerationConfig::tuned(
+                    gen_cfg.llm_voice_max_tokens as i32,
+                    gen_cfg.llm_temperature as f32,
+                    gen_cfg.llm_top_p as f32,
+                );
+                let motion_enabled = deps.mcu.is_some() && gen_cfg.mcu_motion_from_llm;
                 let chat_messages = build_chat_messages(
                     &deps.db,
                     &deps.llm,
@@ -539,6 +639,7 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                     motion_enabled,
                 )
                 .await?;
+                turn_timing.prompt_built_ms = turn_timing.elapsed_ms();
                 tracing::info!("thinking... (generating response)");
                 deps.db
                     .create_message(
@@ -595,6 +696,8 @@ pub async fn run_with<S: FrameSource, P: PlaybackSink>(
                     &deps,
                     interrupt.as_mut(),
                     motion_enabled,
+                    TtsTuning::from_config(&config),
+                    &mut turn_timing,
                 )
                 .await;
                 // `interrupt` borrowed `mic`; NLL ends that borrow at its last
@@ -655,6 +758,7 @@ pub async fn handle_ptt_turn<P: PlaybackSink>(
             &stt_backend_from(&config),
             samples_f32,
             &config.vocabulary_hints,
+            config.asr_temperature as f32,
         )
         .await?;
 
@@ -694,10 +798,11 @@ pub async fn handle_ptt_turn<P: PlaybackSink>(
 
     emit_state(deps, State::Generating);
     let conv_id = get_or_create_conversation(&deps.db, conversation_id).await?;
-    let gen_config = GenerationConfig {
-        max_tokens: VOICE_MAX_TOKENS,
-        ..GenerationConfig::default()
-    };
+    let gen_config = GenerationConfig::tuned(
+        config.llm_voice_max_tokens as i32,
+        config.llm_temperature as f32,
+        config.llm_top_p as f32,
+    );
     let chat_messages = build_chat_messages(
         &deps.db,
         &deps.llm,
@@ -738,6 +843,10 @@ pub async fn handle_ptt_turn<P: PlaybackSink>(
         // phone releases the button instead, which is its own interrupt.
         None::<&mut WakeInterrupt<'_, audio::MicStream>>,
         deps.mcu.is_some() && config.mcu_motion_from_llm,
+        TtsTuning::from_config(&config),
+        // Push-to-talk has no VAD end-of-speech anchor, so this stays unset
+        // and `log_first_audio` stays silent rather than reporting nonsense.
+        &mut TurnTiming::default(),
     )
     .await?;
 
@@ -806,14 +915,15 @@ fn parse_vad_mode(s: &str) -> VadMode {
 async fn wait_for_wake<S: FrameSource>(
     mic: &mut S,
     engine: &mut WakewordEngine,
-    threshold: f32,
-    debounce_frames: u32,
-    vad_mode: VadMode,
-    vocabulary_hints: &str,
-    wake_phrase: &str,
+    segmenter: &mut Option<UtteranceSegmenter>,
+    config: &db::AppConfig,
     stt_backend: &asr::Backend,
     deps: &OrchestratorDeps,
 ) -> Result<WakeSignal, OrchestratorError> {
+    let threshold = config.wake_threshold as f32;
+    let debounce_frames = deps.wake_debounce_frames;
+    let vocabulary_hints = config.vocabulary_hints.as_str();
+    let wake_phrase = config.wake_phrase.as_str();
     // Every call here starts a fresh listening session after a gap where
     // `engine` wasn't fed any audio at all (the whole ack/listen/transcribe/
     // generate/speak turn) — reset its streaming state, or its cached score
@@ -826,7 +936,19 @@ async fn wait_for_wake<S: FrameSource>(
     // `parse_vad_mode`. Defaults to `Quality` (measured: it catches ~76% of
     // frames of quiet far-field speech vs ~59% for `VeryAggressive`, while
     // still rejecting steady room noise at ~1%), same as `listen_for_utterance`.
-    let mut segmenter = UtteranceSegmenter::new(vad_mode, deps.trailing_silence_ms, deps.min_speech_ms);
+    // `retune` (not `UtteranceSegmenter::new`) reuses the same instance
+    // across every call — see its doc comment for why rebuilding per call
+    // was itself the "robot doesn't hear me" bug.
+    let trailing_silence_ms = config.vad_trailing_silence_ms.max(0) as u32;
+    let min_speech_ms = config.vad_min_speech_ms.max(0) as u32;
+    // `VadMode` isn't `Copy`/`Clone` (it's a bare fieldless enum from
+    // `webrtc-vad` with no derives at all), so re-parsing from the config
+    // string is cheaper than fighting the borrow checker over one shared
+    // value — `parse_vad_mode` is a plain string match, negligible cost.
+    let segmenter = segmenter.get_or_insert_with(|| {
+        UtteranceSegmenter::new(parse_vad_mode(&config.vad_mode), trailing_silence_ms, min_speech_ms)
+    });
+    segmenter.retune(parse_vad_mode(&config.vad_mode), trailing_silence_ms, min_speech_ms);
 
     // Peak wake-word score over a rolling window, logged at DEBUG so
     // "I said the wake word and nothing happened" stays diagnosable
@@ -859,14 +981,29 @@ async fn wait_for_wake<S: FrameSource>(
             continue;
         };
 
+        // Dumped before the duration filter below (which silently drops
+        // out-of-range clips via `continue`, with no log at all) so this
+        // path — the one that actually runs when someone says just the wake
+        // word — is inspectable the same way `State::Transcribing` already
+        // is. This was the missing half: that dump only fires *after* a
+        // wake was already detected, so it never captured the wake attempt
+        // itself.
+        dump_utterance_debug("wake_attempt", buf.clone());
+
         let secs = buf.len() as f32 / vad::SAMPLE_RATE as f32;
         if !(IDLE_ASR_MIN_SECS..=IDLE_ASR_MAX_SECS).contains(&secs) {
+            tracing::debug!(secs, "wake-phrase VAD segment out of range, dropped");
             continue;
         }
 
         let transcription = match deps
             .asr
-            .transcribe(stt_backend, i16_to_f32_normalized(&buf), vocabulary_hints)
+            .transcribe(
+                stt_backend,
+                i16_to_f32_normalized(&buf),
+                vocabulary_hints,
+                config.asr_temperature as f32,
+            )
             .await
         {
             Ok(t) => t,
@@ -891,19 +1028,39 @@ async fn wait_for_wake<S: FrameSource>(
     }
 }
 
-/// Diffusion denoising steps for TTS synthesis. Left at the value this
-/// pipeline shipped with — unlike `TTS_SPEED` below, this is a real
-/// quality/speed tradeoff (fewer steps measurably changes how the audio
-/// sounds, not just how long it takes), and that isn't something to tune
-/// blind without being able to listen to the result.
-const TTS_STEPS: usize = 8;
-/// Speech rate multiplier (>1.0 = faster). Nudged up from this pipeline's
-/// original 1.05: unlike `TTS_STEPS`, this only affects pacing, not the
-/// character of the voice, so it's a comparatively safe lever for "don't
-/// make me wait as long" — every response is a little shorter to both
-/// listen to and to synthesize (the diffusion latent is sized from the
-/// predicted, sped-up duration, so shorter audio is also less compute).
-const TTS_SPEED: f32 = 1.15;
+/// `/config`'s TTS synthesis knobs, snapshotted once per turn.
+///
+/// Passed down rather than re-read inside the streaming loop: `speak_response`
+/// synthesizes once per chunk, and a `get_config` there would put a
+/// `spawn_blocking` + process-wide DB mutex on the path between two spoken
+/// chunks.
+#[derive(Debug, Clone, Copy)]
+struct TtsTuning {
+    steps: usize,
+    first_chunk_steps: usize,
+    speed: f32,
+}
+
+impl TtsTuning {
+    fn from_config(config: &db::AppConfig) -> Self {
+        Self {
+            steps: config.tts_steps.max(1) as usize,
+            first_chunk_steps: config.tts_first_chunk_steps.max(1) as usize,
+            speed: config.tts_speed as f32,
+        }
+    }
+
+    /// Diffusion steps for the next chunk: reduced for the first (nothing is
+    /// playing yet, so the user hears the full cost as latency), full quality
+    /// afterwards.
+    fn steps_for(&self, already_speaking: bool) -> usize {
+        if already_speaking {
+            self.steps
+        } else {
+            self.first_chunk_steps
+        }
+    }
+}
 
 /// Maps `AppConfig.default_language` ("indonesian"/"english"/"arabic", see
 /// `db::DEFAULT_LANGUAGES`) to the short code `tts::text::preprocess_text`
@@ -991,6 +1148,84 @@ async fn play_and_wait<S: FrameSource, P: PlaybackSink>(
 /// that synthesis sat directly between the user finishing the wake word and
 /// hearing any response, so caching it is the single biggest latency win in
 /// the loop.
+/// Enqueues a short filler to cover the retrieval + prefill gap.
+///
+/// **Enqueues and returns immediately — it must not wait for drain.** The
+/// whole point is that this audio plays *while* the knowledge base is searched
+/// and the prompt is prefilled; awaiting it would serialize the filler in
+/// front of that work and add latency instead of hiding it. The playback queue
+/// is FIFO, so the real answer's first chunk lands directly behind it and the
+/// two run together as one utterance.
+///
+/// Cached exactly like the wake ack (same struct, keyed on voice + phrase +
+/// language), because re-synthesizing it every turn would itself be a delay.
+async fn play_backchannel<P: PlaybackSink>(
+    deps: &OrchestratorDeps,
+    playback: &P,
+    config: &db::AppConfig,
+    cache: &mut Vec<AckCache>,
+) -> Result<(), OrchestratorError> {
+    if !config.backchannel_enabled {
+        return Ok(());
+    }
+    let variants = config.backchannel_variants();
+    if variants.is_empty() {
+        return Ok(());
+    }
+    let lang = tts_lang_code(&config.default_language);
+
+    // Voice or language changed under us — every cached rendering is of the
+    // wrong voice now, so drop the lot rather than checking each entry and
+    // leaving stale ones to accumulate for the life of the process.
+    if cache
+        .first()
+        .is_some_and(|c| c.voice != config.tts_voice || c.lang != lang)
+    {
+        cache.clear();
+    }
+
+    // Pick first, synthesize only on a miss. Choosing before the cache lookup
+    // is what makes this uniform over the phrases — picking from the *cached*
+    // ones instead would lock onto whichever phrase happened to be synthesized
+    // first and never explore the rest.
+    let phrase = {
+        use rand::Rng;
+        let idx = rand::thread_rng().gen_range(0..variants.len());
+        variants[idx].to_string()
+    };
+
+    let (samples, sample_rate) = match cache.iter().find(|c| c.phrase == phrase) {
+        Some(cached) => (cached.samples.clone(), cached.sample_rate),
+        None => {
+            let Some(style) = deps.voice_styles.get(&config.tts_voice).cloned() else {
+                return Ok(());
+            };
+            let out = deps
+                .tts
+                .synthesize(
+                    &tts_backend_from(config),
+                    phrase.clone(),
+                    lang.to_string(),
+                    style,
+                    config.tts_steps.max(1) as usize,
+                    config.tts_speed as f32,
+                )
+                .await?;
+            let (samples, sample_rate) = (out.samples, out.sample_rate);
+            cache.push(AckCache {
+                voice: config.tts_voice.clone(),
+                phrase,
+                lang: lang.to_string(),
+                samples: samples.clone(),
+                sample_rate,
+            });
+            (samples, sample_rate)
+        }
+    };
+    playback.enqueue(samples, sample_rate)?;
+    Ok(())
+}
+
 async fn play_ack<S: FrameSource, P: PlaybackSink>(
     deps: &OrchestratorDeps,
     mic: &S,
@@ -1020,8 +1255,8 @@ async fn play_ack<S: FrameSource, P: PlaybackSink>(
                     config.ack_phrase.clone(),
                     lang.to_string(),
                     style,
-                    TTS_STEPS,
-                    TTS_SPEED,
+                    config.tts_steps.max(1) as usize,
+                    config.tts_speed as f32,
                 )
                 .await?;
             let (samples, sample_rate) = (out.samples, out.sample_rate);
@@ -1060,12 +1295,70 @@ async fn play_idle_earcon<S: FrameSource, P: PlaybackSink>(
     play_and_wait(mic, playback, samples, SAMPLE_RATE).await
 }
 
+/// Dumps the most recently captured utterance to disk as a WAV file,
+/// overwriting the previous one for the same `label` — bounded disk use, no
+/// config needed, safe to leave on permanently. Exists because ASR kept
+/// returning `[BLANK_AUDIO]`/empty for captures that looked plausible by
+/// duration alone (0.3-1.2s), with no way to tell from logs whether that's
+/// genuinely noise or a pipeline bug mangling real speech before it reaches
+/// whisper — this makes the exact bytes handed to ASR inspectable
+/// (`data/debug_last_<label>.wav`). `label` distinguishes the two call
+/// sites — `wait_for_wake`'s VAD-backup wake-phrase check runs its own
+/// separate transcription *before* any wake is detected, so it needed its
+/// own dump; a shared filename would make it ambiguous which stage last
+/// wrote it. Runs off the async task via `spawn_blocking` and is
+/// fire-and-forget: a debug dump must never slow down or fail a real turn.
+fn dump_utterance_debug(label: &'static str, pcm16: Vec<i16>) {
+    tokio::task::spawn_blocking(move || {
+        let path = format!("data/debug_last_{label}.wav");
+        if let Err(e) = write_wav_i16(&path, &pcm16, vad::SAMPLE_RATE) {
+            tracing::debug!(error = %e, "failed to write debug utterance dump (non-fatal)");
+        }
+    });
+}
+
+/// Minimal mono 16-bit PCM WAV writer, hand-rolled rather than pulling in
+/// `hound` as a dependency just for this one debug-only dump.
+fn write_wav_i16(path: &str, samples: &[i16], sample_rate: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let data_len = (samples.len() * 2) as u32;
+    let byte_rate = sample_rate * 2;
+    let mut buf = Vec::with_capacity(44 + samples.len() * 2);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes()); // block align
+    buf.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    // Write to a temp file and rename, rather than writing `path` in place.
+    // `File::create` truncates immediately, so anything reading the dump
+    // while a new capture is being written saw a zero-length or half-written
+    // file — this actually happened: a dump sent for inspection arrived as a
+    // 0-second WAV, wasting a debugging round-trip. `rename` within the same
+    // directory is atomic, so readers always see either the previous
+    // complete dump or the new one, never a partial.
+    let tmp = format!("{path}.tmp");
+    std::fs::File::create(&tmp)?.write_all(&buf)?;
+    std::fs::rename(&tmp, path)
+}
+
 async fn listen_for_utterance<S: FrameSource>(
     mic: &mut S,
+    segmenter: &mut Option<UtteranceSegmenter>,
     idle_timeout: Duration,
     trailing_silence_ms: u32,
     min_speech_ms: u32,
-    vad_mode: VadMode,
+    vad_mode: &str,
 ) -> Result<Option<Vec<i16>>, OrchestratorError> {
     // Configurable via `/config`'s VAD level setting — see `parse_vad_mode`.
     // Defaults to `Quality` (webrtc-vad's least-aggressive/most-sensitive
@@ -1080,7 +1373,21 @@ async fn listen_for_utterance<S: FrameSource>(
     // idle-times-out — the wake word fires, but nothing you say afterward
     // gets picked up. Only raise this if your mic is very close-talking and
     // you're getting false wakes/captures from room noise.
-    let mut segmenter = UtteranceSegmenter::new(vad_mode, trailing_silence_ms, min_speech_ms);
+    //
+    // `retune`, not `UtteranceSegmenter::new`: reuses the caller's instance
+    // across every turn instead of rebuilding it — see `retune`'s doc
+    // comment. Rebuilding per turn used to hand webrtc-vad a decalibrated
+    // instance every single time, which reliably misread frame 1 as speech —
+    // exactly the "instant false trigger, then silence" pattern that looks
+    // like the mic doesn't work at all.
+    //
+    // `VadMode` isn't `Copy`/`Clone`, so `vad_mode` is taken as the raw
+    // config string here and re-parsed at each use below rather than passed
+    // in pre-parsed — `parse_vad_mode` is a cheap string match either way.
+    let segmenter = segmenter.get_or_insert_with(|| {
+        UtteranceSegmenter::new(parse_vad_mode(vad_mode), trailing_silence_ms, min_speech_ms)
+    });
+    segmenter.retune(parse_vad_mode(vad_mode), trailing_silence_ms, min_speech_ms);
     let deadline = tokio::time::sleep(idle_timeout);
     tokio::pin!(deadline);
     // Hard ceiling independent of `is_in_speech()` — the `idle_timeout`
@@ -1145,6 +1452,10 @@ async fn speak_response<P: PlaybackSink, S: FrameSource>(
     deps: &OrchestratorDeps,
     mut interrupt: Option<&mut WakeInterrupt<'_, S>>,
     motion_enabled: bool,
+    tts_tuning: TtsTuning,
+    // Stamped here because this is where the two moments that matter happen:
+    // the first token arriving, and the first audio reaching the speaker.
+    timing: &mut TurnTiming,
 ) -> Result<SpeakOutcome, OrchestratorError> {
     let mut chunker = SentenceChunker::new();
     let mut full_text = String::new();
@@ -1175,6 +1486,9 @@ async fn speak_response<P: PlaybackSink, S: FrameSource>(
                 full_text.push_str(&text);
                 // The command block must never reach TTS or the live
                 // transcript feed — it would be read aloud / shown as text.
+                if timing.first_token_ms.is_none() {
+                    timing.first_token_ms = timing.elapsed_ms();
+                }
                 let speakable = match block_filter.as_mut() {
                     Some(f) => f.push(&text),
                     None => text.clone(),
@@ -1196,14 +1510,15 @@ async fn speak_response<P: PlaybackSink, S: FrameSource>(
                                 chunk_text,
                                 response_lang.to_string(),
                                 Arc::clone(style),
-                                TTS_STEPS,
-                                TTS_SPEED,
+                                tts_tuning.steps_for(spoke),
+                                tts_tuning.speed,
                             )
                             .await?;
                         let (samples, sample_rate) = (out.samples, out.sample_rate);
                         total_audio_secs += samples.len() as f64 / sample_rate as f64;
                         if !spoke {
                             spoke = true;
+                            timing.log_first_audio();
                             emit_state(deps, State::Speaking);
                         }
                         playback.enqueue(samples, sample_rate)?;
@@ -1236,11 +1551,16 @@ async fn speak_response<P: PlaybackSink, S: FrameSource>(
                             chunk_text,
                             response_lang.to_string(),
                             Arc::clone(style),
-                            TTS_STEPS,
-                            TTS_SPEED,
+                            tts_tuning.steps_for(spoke),
+                            tts_tuning.speed,
                         )
                         .await?;
                     total_audio_secs += out.samples.len() as f64 / out.sample_rate as f64;
+                    if !spoke {
+                        spoke = true;
+                        timing.log_first_audio();
+                        emit_state(deps, State::Speaking);
+                    }
                     playback.enqueue(out.samples, out.sample_rate)?;
                 }
             }
@@ -1254,6 +1574,9 @@ async fn speak_response<P: PlaybackSink, S: FrameSource>(
         dispatch_motion(link, &intent.commands);
     }
 
+    // With the chunker holding short clauses back (see `tts::chunker`), a
+    // brief reply can reach here having emitted nothing at all — so this is
+    // frequently the chunk the user is actually waiting on, not just a tail.
     if let Some(remaining) = chunker.flush() {
         if let Some(style) = style {
             let out = tts
@@ -1262,13 +1585,17 @@ async fn speak_response<P: PlaybackSink, S: FrameSource>(
                     remaining,
                     response_lang.to_string(),
                     Arc::clone(style),
-                    TTS_STEPS,
-                    TTS_SPEED,
+                    tts_tuning.steps_for(spoke),
+                    tts_tuning.speed,
                 )
                 .await?;
             let (samples, sample_rate) = (out.samples, out.sample_rate);
             total_audio_secs += samples.len() as f64 / sample_rate as f64;
+            // Last synthesis of the turn, so nothing reads `spoke` after this.
             if !spoke {
+                // The flush path: a short reply that never released a chunk
+                // mid-stream still makes its first sound here.
+                timing.log_first_audio();
                 emit_state(deps, State::Speaking);
             }
             playback.enqueue(samples, sample_rate)?;

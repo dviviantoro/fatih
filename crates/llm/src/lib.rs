@@ -8,6 +8,7 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaModel};
+use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::sampling::LlamaSampler;
 use tokio::sync::mpsc;
 
@@ -84,7 +85,47 @@ impl Default for GenerationConfig {
     }
 }
 
+/// Removes interior NUL bytes from prompt content.
+///
+/// `LlamaChatMessage` stores its content as a `CString`, so a single NUL
+/// anywhere in a message aborts the whole call with
+/// `nul byte found in provided data`. Prompt text is assembled from places
+/// this crate does not control — most dangerously the RAG retrieval context,
+/// which comes from PDF extraction where unmapped glyphs routinely become
+/// NULs. `rag::extract_text` now strips them at ingestion, but this is the
+/// last line before the C boundary and it guards *every* source, including
+/// documents already stored before that fix and text typed straight into the
+/// chat box. Losing a NUL costs nothing; letting one through costs the turn.
+fn strip_interior_nuls(content: &str) -> String {
+    if !content.contains('\0') {
+        // Overwhelmingly the common case — don't copy for nothing.
+        return content.to_string();
+    }
+    tracing::warn!(
+        count = content.matches('\0').count(),
+        "stripped NUL bytes from prompt content before the chat template"
+    );
+    content.replace('\0', "")
+}
+
 impl GenerationConfig {
+    /// Applies the user-tunable sampling settings from `/config`'s LLM tab.
+    ///
+    /// Takes primitives rather than `db::AppConfig` to keep this crate free
+    /// of a `db` dependency, matching [`Backend::from_config`]. The knobs
+    /// left out are deliberate: `repeat_penalty`/`repeat_last_n` guard
+    /// against a degenerate-loop failure mode (see the field docs) and
+    /// `seed` only affects reproducibility — none are things to hand to a
+    /// slider.
+    pub fn tuned(max_tokens: i32, temperature: f32, top_p: f32) -> Self {
+        Self {
+            max_tokens,
+            temperature,
+            top_p,
+            ..Self::default()
+        }
+    }
+
     /// Tuned for structured JSON extraction (document ingestion): a stronger
     /// repetition penalty over a longer window, and a much lower token cap.
     ///
@@ -104,6 +145,37 @@ impl GenerationConfig {
     }
 }
 
+/// How many prompt tokens llama.cpp processes per `decode` call.
+///
+/// Trades a negligible amount of prefill throughput for a large reduction in
+/// CUDA compute-buffer size — see the comment in [`LlmEngine::load`]. Prompts
+/// longer than this are fed in successive chunks by
+/// [`LlmEngine::run_generation`], so this does not cap prompt length.
+const PROMPT_BATCH_TOKENS: u32 = 512;
+
+/// Physical micro-batch: how many tokens llama.cpp materializes activations
+/// (and, critically, output logits) for at once.
+///
+/// This is what actually sizes the CUDA "compute pp" buffer, and it scales
+/// with the model's vocabulary: at llama.cpp's default of 512, a
+/// 128k-vocab model like Llama-3.2 wants `128256 × 4 bytes × 512` ≈ 262 MiB
+/// for logits alone (~278 MiB with overhead), which `cudaMalloc` refused on
+/// this board on top of the weights and KV cache. 128 brings that to ~65 MiB.
+///
+/// The cost is more kernel launches during prefill, and prefill is most of
+/// the gap between the user finishing their question and the robot starting
+/// to speak: a knowledge turn prefills ~1900 tokens, measured at ~1275 tok/s
+/// (~1.5s) with `first_token_ms` instrumentation, against just 8ms for the
+/// retrieval everyone assumes is the culprit.
+///
+/// **Measured: raising this to 256 is not worth it.** It was tried on this
+/// board once TTS-first loading freed headroom, and moved time-to-first-token
+/// by ~20ms (1500 -> 1482) on a ~1900-token prompt. Prefill here is bound by
+/// memory bandwidth, not by kernel-launch count, so the extra ~65 MiB of
+/// logits buys nothing and spends headroom TTS needs to stay on the GPU.
+/// Left at 128; do not re-raise it without new evidence.
+const PROMPT_UBATCH_TOKENS: u32 = 128;
+
 pub struct LlmEngine {
     _backend: LlamaBackend,
     model: &'static LlamaModel,
@@ -117,6 +189,10 @@ pub struct LlmEngine {
     // ("null reference from llama.cpp") when the allocation failed.
     context: Mutex<LlamaContext<'static>>,
     n_ctx: u32,
+    /// Exact tokens currently resident in the KV cache, so the next turn can
+    /// skip re-prefilling whatever prefix it shares. Guarded by the same mutex
+    /// as `context` — the two must never disagree about what is cached.
+    cached_tokens: Mutex<Vec<LlamaToken>>,
 }
 
 // SAFETY: `llama_cpp_2::context::LlamaContext` isn't marked `Send`/`Sync`
@@ -144,14 +220,43 @@ impl LlmEngine {
         // self-referential struct.
         let model: &'static LlamaModel = Box::leak(Box::new(model));
 
-        // `n_batch` (llama.cpp's internal physical batch size) defaults to
-        // 2048, independent of `n_ctx` — set it to match `n_ctx` so a single
-        // decode call can accept a full-context-length prompt (RAG context +
-        // system prompt + history can comfortably exceed 2048 tokens) without
-        // llama.cpp needing us to chunk the initial prompt decode ourselves.
+        // Prompt-processing batch size. This directly sizes llama.cpp's CUDA
+        // compute buffers, and on this board's shared 7.4 GB pool that is the
+        // difference between starting and not: at `n_batch = n_ctx = 4096` the
+        // reserve wanted a ~278 MiB buffer on top of ~1.9 GiB of weights and
+        // the KV cache, and `cudaMalloc` refused it.
+        //
+        // This used to be pinned to `n_ctx` so a full-context prompt could go
+        // into a single `decode` call. `run_generation` now feeds the prompt in
+        // `n_batch`-sized chunks instead, so that constraint is gone and this
+        // can be sized for memory rather than for the caller's convenience.
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(Some(n_ctx))
-            .with_n_batch(n_ctx.get());
+            .with_n_batch(PROMPT_BATCH_TOKENS)
+            .with_n_ubatch(PROMPT_UBATCH_TOKENS)
+            // Quantized KV cache — the difference between "starts" and
+            // "cudaMalloc failed" on this board.
+            //
+            // At f16 the cache is `2 × layers × kv_heads × head_dim × n_ctx ×
+            // 2 bytes`, which for this model at 4096 context is ~470 MiB on
+            // top of ~1.9 GiB of weights. The GPU here draws from the same
+            // 7.4 GB the OS is using and cannot reclaim page cache, so that
+            // total lands right at the ceiling: startup succeeded or failed
+            // depending on how much cache a recent build had left behind.
+            //
+            // Q8_0 halves it to ~235 MiB. Eight bits per KV element is well
+            // within the noise for chat — far less lossy than the Q4_K_M
+            // weights already in use — and it buys back enough headroom to
+            // start reliably without giving up context length, which is the
+            // alternative and a much more visible loss.
+            //
+            // Flash attention is required, not optional: llama.cpp's CUDA
+            // backend only has quantized-KV kernels on the flash-attention
+            // path and silently falls back to f16 otherwise, which would undo
+            // the saving. It is also faster in its own right.
+            .with_flash_attention_policy(llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_ENABLED)
+            .with_type_k(llama_cpp_2::context::params::KvCacheType::Q8_0)
+            .with_type_v(llama_cpp_2::context::params::KvCacheType::Q8_0);
         let context = model
             .new_context(&backend, ctx_params)
             .map_err(|e| LlmError::ContextCreate(e.to_string()))?;
@@ -161,6 +266,7 @@ impl LlmEngine {
             model,
             context: Mutex::new(context),
             n_ctx: n_ctx.get(),
+            cached_tokens: Mutex::new(Vec::new()),
         })
     }
 
@@ -182,6 +288,8 @@ impl LlmEngine {
     /// Formats a message list using the chat template baked into the GGUF
     /// (falls back to ChatML if the model has none), ending with an open
     /// assistant turn ready for generation.
+    ///
+    /// Message content is NUL-stripped first — see [`strip_interior_nuls`].
     pub fn format_chat_prompt(&self, messages: &[ChatMessage]) -> Result<String, LlmError> {
         let tmpl = match self.model.chat_template(None) {
             Ok(t) => t,
@@ -190,7 +298,7 @@ impl LlmEngine {
         };
         let chat_messages: Vec<LlamaChatMessage> = messages
             .iter()
-            .map(|m| LlamaChatMessage::new(m.role.clone(), m.content.clone()))
+            .map(|m| LlamaChatMessage::new(m.role.clone(), strip_interior_nuls(&m.content)))
             .collect::<Result<_, _>>()
             .map_err(|e| LlmError::ChatTemplate(e.to_string()))?;
         let rendered = self
@@ -239,11 +347,6 @@ impl LlmEngine {
             .context
             .lock()
             .map_err(|_| LlmError::Backend("llm context mutex poisoned".to_string()))?;
-        // Each call re-decodes a full, independent prompt (chat history is
-        // baked into `prompt` by the caller, not carried incrementally in
-        // the KV cache) — clear stale state from the previous call first.
-        ctx.clear_kv_cache();
-
         let tokens_list = self
             .model
             .str_to_token(prompt, AddBos::Always)
@@ -254,23 +357,97 @@ impl LlmEngine {
             return Err(LlmError::PromptTooLong);
         }
 
-        // Sized to `n_ctx`, not a hardcoded constant — a fixed 512-token
-        // capacity here previously made any prompt longer than 512 tokens
-        // (easy to hit once RAG context is injected) fail with "decode
-        // failed: Insufficient Space of 512" on the very first `batch.add`
-        // past that point.
-        let mut batch = LlamaBatch::new(n_ctx as usize, 1);
-        let last_index = (tokens_list.len() - 1) as i32;
-        for (i, token) in (0_i32..).zip(tokens_list) {
-            let is_last = i == last_index;
-            batch
-                .add(token, i, &[0], is_last)
+        // Reuse whatever leading tokens are already in the KV cache instead of
+        // re-prefilling them.
+        //
+        // Prefill dominates time-to-first-token here: a knowledge turn prefills
+        // ~1900 tokens at ~1275 tok/s (~1.5s), of which the ~482-token system
+        // prompt is byte-identical on *every* turn. Re-decoding it each time
+        // costs ~380ms for nothing.
+        //
+        // The reuse length is an **exact token-by-token comparison**, not a
+        // hash and not an assumption about prompt structure. That matters: the
+        // failure mode of getting this wrong is not an error but silently
+        // wrong attention over a mismatched cache. Comparing the actual tokens
+        // makes divergence impossible to miss — `build_chat_messages` drops
+        // history turns and RAG chunks between turns, so the prefix genuinely
+        // does shift.
+        //
+        // At least one token must always be re-decoded: sampling reads logits
+        // from the last decoded position, so a fully-reused prompt would leave
+        // nothing to sample from.
+        //
+        // **Known, accepted behaviour change:** an identical prompt can now
+        // produce a slightly different reply depending on whether the cache
+        // was warm. Verified with greedy decoding: cold and warm agree
+        // byte-for-byte for ~68% of the reply, then diverge at a near-tied
+        // token, with both continuations coherent and correctly grounded.
+        // That is float non-associativity, not bad attention — the reused tail
+        // decodes in a 1-token batch where a cold run uses batches of up to
+        // 512, so the matmul reduction order differs and logits move in the
+        // last bits. Multi-turn coreference ("di mana lokasinya?") still
+        // resolves correctly, which is what a genuinely corrupt cache would
+        // break first.
+        let mut cached = self
+            .cached_tokens
+            .lock()
+            .map_err(|_| LlmError::Backend("llm cache mutex poisoned".to_string()))?;
+        let max_reuse = tokens_list.len().saturating_sub(1);
+        let reuse = tokens_list
+            .iter()
+            .zip(cached.iter())
+            .take(max_reuse)
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        if reuse == 0 {
+            ctx.clear_kv_cache();
+        } else {
+            // Drop everything from `reuse` onward, keeping [0, reuse).
+            ctx.clear_kv_cache_seq(Some(0), Some(reuse as u32), None)
+                .map_err(|e| LlmError::Backend(e.to_string()))?;
+        }
+        tracing::debug!(
+            prompt_tokens = tokens_list.len(),
+            reused_tokens = reuse,
+            "kv cache prefix reuse"
+        );
+        // Record what the cache will hold once this prompt is decoded. Set
+        // before generation because the generated tokens are appended to the
+        // same sequence, and the next turn's prompt will not match them — the
+        // comparison above stops at the first difference either way.
+        *cached = tokens_list.clone();
+        drop(cached);
+
+        // Fed to llama.cpp in `PROMPT_BATCH_TOKENS`-sized chunks rather than as
+        // one giant batch. The batch only needs to hold one chunk, and the KV
+        // cache carries state across the chunks, so this is equivalent to the
+        // single-decode version while keeping the compute buffers small enough
+        // to actually allocate on this board (see `load`). Positions stay
+        // absolute across chunks, and only the very last token requests logits.
+        let batch_capacity = PROMPT_BATCH_TOKENS as usize;
+        let mut batch = LlamaBatch::new(batch_capacity, 1);
+        let n_prompt = tokens_list.len();
+        let last_index = n_prompt - 1;
+        // Positions stay absolute: the reused prefix already occupies [0,
+        // reuse), so the tail continues from there rather than restarting.
+        for (chunk_index, chunk) in tokens_list[reuse..].chunks(batch_capacity).enumerate() {
+            batch.clear();
+            let base = reuse + chunk_index * batch_capacity;
+            for (offset, &token) in chunk.iter().enumerate() {
+                let pos = base + offset;
+                batch
+                    .add(token, pos as i32, &[0], pos == last_index)
+                    .map_err(|e| LlmError::Decode(e.to_string()))?;
+            }
+            ctx.decode(&mut batch)
                 .map_err(|e| LlmError::Decode(e.to_string()))?;
         }
-        ctx.decode(&mut batch)
-            .map_err(|e| LlmError::Decode(e.to_string()))?;
 
-        let mut n_cur = batch.n_tokens();
+        // Absolute position of the next token to generate. Taken from the
+        // prompt length, not `batch.n_tokens()`, which after chunking only
+        // reflects the final chunk.
+        let mut n_cur = n_prompt as i32;
         let n_len = n_cur + config.max_tokens;
         let mut decoder = encoding_rs::UTF_8.new_decoder();
         // Penalties run first, on raw logits, before temperature/top-p
@@ -317,7 +494,7 @@ impl LlmEngine {
 
 pub mod openrouter;
 
-pub use openrouter::{OpenRouterClient, OpenRouterModel};
+pub use openrouter::{CloudProvider, OpenRouterClient, OpenRouterModel};
 
 /// Conservative prompt budget assumed for cloud models, in tokens.
 ///
@@ -341,7 +518,14 @@ const CLOUD_CHARS_PER_TOKEN: i32 = 3;
 #[derive(Debug, Clone)]
 pub enum Backend {
     Local,
-    OpenRouter { api_key: String, model: String },
+    /// An OpenAI-compatible cloud service — OpenRouter or Groq. They differ
+    /// only by base URL and credentials, so one variant covers both; see
+    /// [`openrouter::CloudProvider`].
+    Cloud {
+        provider: CloudProvider,
+        api_key: String,
+        model: String,
+    },
 }
 
 impl Backend {
@@ -353,33 +537,37 @@ impl Backend {
     /// one. `/config`'s "Test connection" button is where a bad setup is
     /// meant to surface.
     pub fn from_config(kind: &str, api_key: &str, model: &str) -> Self {
-        if !kind.eq_ignore_ascii_case("openrouter") {
+        let Some(provider) = CloudProvider::from_kind(kind) else {
             return Backend::Local;
-        }
+        };
         if api_key.trim().is_empty() || model.trim().is_empty() {
             tracing::warn!(
+                provider = provider.name(),
                 has_key = !api_key.trim().is_empty(),
                 has_model = !model.trim().is_empty(),
-                "llm_backend is set to openrouter but the API key or model is missing — \
+                "llm_backend is set to a cloud provider but the API key or model is missing — \
                  falling back to the local model. Fix this in /config."
             );
             return Backend::Local;
         }
-        Backend::OpenRouter {
+        Backend::Cloud {
+            provider,
             api_key: api_key.to_string(),
             model: model.to_string(),
         }
     }
 
     pub fn is_cloud(&self) -> bool {
-        matches!(self, Backend::OpenRouter { .. })
+        matches!(self, Backend::Cloud { .. })
     }
 
     /// Short label for logs and `/monitor`-style status, never including the key.
     pub fn label(&self) -> String {
         match self {
             Backend::Local => "local".to_string(),
-            Backend::OpenRouter { model, .. } => format!("openrouter:{model}"),
+            Backend::Cloud { provider, model, .. } => {
+                format!("{}:{model}", provider.name().to_lowercase())
+            }
         }
     }
 }
@@ -424,8 +612,8 @@ impl ChatEngine {
     ) -> Result<mpsc::Receiver<Result<String, LlmError>>, LlmError> {
         match backend {
             Backend::Local => self.local.generate_chat_stream(messages, config),
-            Backend::OpenRouter { api_key, model } => {
-                Ok(self.cloud.chat_stream(api_key, model, messages, config))
+            Backend::Cloud { provider, api_key, model } => {
+                Ok(self.cloud.chat_stream(*provider, api_key, model, messages, config))
             }
         }
     }
@@ -435,7 +623,7 @@ impl ChatEngine {
     pub fn prompt_budget(&self, backend: &Backend, max_tokens: i32) -> i32 {
         match backend {
             Backend::Local => self.local.n_ctx() as i32 - max_tokens,
-            Backend::OpenRouter { .. } => CLOUD_PROMPT_BUDGET - max_tokens,
+            Backend::Cloud { .. } => CLOUD_PROMPT_BUDGET - max_tokens,
         }
     }
 
@@ -452,7 +640,7 @@ impl ChatEngine {
                 let prompt = self.local.format_chat_prompt(messages)?;
                 Ok(self.local.count_tokens(&prompt)? as i32)
             }
-            Backend::OpenRouter { .. } => {
+            Backend::Cloud { .. } => {
                 let chars: usize = messages
                     .iter()
                     .map(|m| m.content.len() + m.role.len() + 4)

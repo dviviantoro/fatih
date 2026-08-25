@@ -61,16 +61,23 @@ echo " (compute capability ${CUDA_ARCH}) — this takes a while (1-3+ hours"
 echo " on Orin Nano), most of it single-threaded CUDA kernel compilation."
 echo "==================================================================="
 
-if pgrep -x fatih-server >/dev/null 2>&1; then
-    echo "fatih-server is running — stop it first (frees ~6GB+ RAM this" >&2
-    echo "build needs): pkill -x fatih-server" >&2
+if pgrep -x robot-server >/dev/null 2>&1; then
+    echo "robot-server is running — stop it first (frees ~6GB+ RAM this" >&2
+    echo "build needs): pkill -x robot-server" >&2
     exit 1
 fi
 
-free_mib=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
+# Combined RAM+swap headroom, same methodology as check_available_memory() in
+# crates/api/src/main.rs — MemAvailable alone is too strict on a desktop
+# session (VSCode/gnome-shell/etc. legitimately holding several GB) when there
+# is real swap capacity backing it; a plain MemAvailable-only check rejected a
+# build with 2.8GB of untouched swap sitting right there.
+mem_avail_mib=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
+swap_free_mib=$(awk '/SwapFree/ {print int($2/1024)}' /proc/meminfo)
+free_mib=$((mem_avail_mib + swap_free_mib))
 if [ "$free_mib" -lt 4000 ]; then
-    echo "Only ${free_mib}MiB available — this build wants real headroom." >&2
-    echo "Consider a temporary swapfile if you don't already have one, e.g.:" >&2
+    echo "Only ${mem_avail_mib}MiB RAM + ${swap_free_mib}MiB swap available — this build wants" >&2
+    echo "real headroom. Consider a temporary swapfile if you don't already have one, e.g.:" >&2
     echo "  sudo fallocate -l 12G /swapfile_ortbuild && sudo chmod 600 /swapfile_ortbuild \\" >&2
     echo "    && sudo mkswap /swapfile_ortbuild && sudo swapon /swapfile_ortbuild" >&2
     exit 1

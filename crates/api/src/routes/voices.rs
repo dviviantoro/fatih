@@ -45,6 +45,11 @@ pub async fn preview_voice(
                 code: "VOICE_NOT_FOUND",
             })?;
 
+    // Steps and speed come from config so that previewing after changing them
+    // actually demonstrates the change — this button is what /config's TTS tab
+    // points at for judging a lower step count by ear.
+    let config = state.db.get_config().await?;
+
     // Pinned to the local backend on purpose: this button previews a
     // *Supertonic voice style*, which is what `id` names. Routing it through
     // the configured backend would make it synthesize with a cloud voice that
@@ -56,8 +61,8 @@ pub async fn preview_voice(
             PREVIEW_TEXT.to_string(),
             "en".to_string(),
             style,
-            8,
-            1.05,
+            config.tts_steps.max(1) as usize,
+            config.tts_speed as f32,
         )
         .await?;
 

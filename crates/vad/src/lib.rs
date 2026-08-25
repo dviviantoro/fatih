@@ -58,6 +58,28 @@ impl VadGate {
     }
 }
 
+/// How much of the end-of-utterance silence to keep in the emitted buffer.
+///
+/// The segmenter only knows speech ended by waiting out `trailing_silence_ms`
+/// of quiet, and every one of those frames was appended to the buffer — so
+/// without trimming, each utterance handed to ASR carries the full silence
+/// tail (600ms by default). Whisper then transcribes silence that cannot
+/// contain any words, and pays for it in encoder frames.
+///
+/// A short pad is still kept: cutting flush against the last speech frame
+/// clips trailing consonants, and whisper's decoder does better with a little
+/// room after the final word.
+const TRAILING_SILENCE_KEEP_FRAMES: u32 = 5; // 100ms at FRAME_MS
+
+/// Drops all but [`TRAILING_SILENCE_KEEP_FRAMES`] of the silence the
+/// segmenter waited out, in place.
+fn trim_trailing_silence(buffer: &mut Vec<i16>, silence_frames: u32) {
+    let droppable = silence_frames.saturating_sub(TRAILING_SILENCE_KEEP_FRAMES) as usize;
+    let drop_samples = droppable * FRAME_SAMPLES;
+    let keep = buffer.len().saturating_sub(drop_samples);
+    buffer.truncate(keep);
+}
+
 /// One segmentation event, emitted as frames are pushed through
 /// [`UtteranceSegmenter::push_frame`].
 #[derive(Debug, Clone, PartialEq)]
@@ -80,8 +102,23 @@ enum SegState {
 /// speech start and end-of-utterance (enough trailing silence after enough
 /// accumulated speech). Pure buffering/timing logic lives in [`Self::advance`]
 /// so it's testable without depending on the real VAD's audio classification.
+/// `VadMode` (from `webrtc-vad`) derives nothing at all, not even
+/// `PartialEq` — this gives [`UtteranceSegmenter::retune`] something
+/// comparable to decide whether the underlying `Vad` actually needs
+/// rebuilding, without taking on a dependency-defined type by value just to
+/// stash it in a field.
+fn vad_mode_id(mode: &VadMode) -> u8 {
+    match mode {
+        VadMode::Quality => 0,
+        VadMode::LowBitrate => 1,
+        VadMode::Aggressive => 2,
+        VadMode::VeryAggressive => 3,
+    }
+}
+
 pub struct UtteranceSegmenter {
     gate: VadGate,
+    mode_id: u8,
     state: SegState,
     buffer: Vec<i16>,
     trailing_silence_frames_needed: u32,
@@ -97,6 +134,7 @@ impl UtteranceSegmenter {
     /// spurious speech frame immediately followed by silence).
     pub fn new(mode: VadMode, trailing_silence_ms: u32, min_speech_ms: u32) -> Self {
         Self {
+            mode_id: vad_mode_id(&mode),
             gate: VadGate::new(mode),
             state: SegState::WaitingForSpeech,
             buffer: Vec::new(),
@@ -112,6 +150,33 @@ impl UtteranceSegmenter {
         self.buffer.clear();
         self.silence_run = 0;
         self.speech_run = 0;
+    }
+
+    /// Applies the latest `/config` settings to an existing segmenter for
+    /// the next turn, reusing the underlying `Vad` instead of discarding it.
+    ///
+    /// webrtc-vad adapts an internal noise-floor estimate over a fresh
+    /// instance's first several frames; a brand-new `Vad` starts
+    /// uncalibrated and reliably misreads frame 1 as speech. Every call site
+    /// here used to construct a fresh [`UtteranceSegmenter`] (and therefore
+    /// a fresh `Vad`) on every single turn, so that cold-start misfire hit
+    /// on *every* turn, not just process startup — logged as an instant
+    /// spurious `SpeechStarted` the moment listening began, one real
+    /// listening window wasted per turn on a phantom trigger before the VAD
+    /// settled down. Reusing the instance (rebuilt only if `mode` itself
+    /// changed, which `Vad` has no in-place way to apply) keeps it
+    /// calibrated across turns. `reset()` already left `gate` untouched;
+    /// this just does the same for the two threshold fields, which "config
+    /// changed" (not device audio) legitimately updates every turn.
+    pub fn retune(&mut self, mode: VadMode, trailing_silence_ms: u32, min_speech_ms: u32) {
+        let mode_id = vad_mode_id(&mode);
+        if mode_id != self.mode_id {
+            self.gate = VadGate::new(mode);
+            self.mode_id = mode_id;
+        }
+        self.trailing_silence_frames_needed = trailing_silence_ms.max(FRAME_MS) / FRAME_MS;
+        self.min_speech_frames_needed = min_speech_ms.max(FRAME_MS) / FRAME_MS;
+        self.reset();
     }
 
     /// `frame` must be exactly [`FRAME_SAMPLES`] i16 samples.
@@ -144,9 +209,11 @@ impl UtteranceSegmenter {
                     self.silence_run += 1;
                     if self.silence_run >= self.trailing_silence_frames_needed {
                         let enough_speech = self.speech_run >= self.min_speech_frames_needed;
-                        let buffer = std::mem::take(&mut self.buffer);
+                        let silence_frames = self.silence_run;
+                        let mut buffer = std::mem::take(&mut self.buffer);
                         self.reset();
                         if enough_speech {
+                            trim_trailing_silence(&mut buffer, silence_frames);
                             Some(SegmentEvent::UtteranceEnded(buffer))
                         } else {
                             // Silence outlasted a too-short speech blip (noise,
@@ -260,6 +327,53 @@ mod tests {
         assert!(!s.is_in_speech());
     }
 
+    /// The silence the segmenter waits out must not be shipped to ASR — it
+    /// cannot contain speech, and whisper pays encoder time for it.
+    #[test]
+    fn trailing_silence_is_trimmed_off_the_emitted_utterance() {
+        // Production settings: 600ms trailing silence = 30 frames.
+        let mut s = UtteranceSegmenter::new(VadMode::Aggressive, 600, 40);
+        let frame = silent_frame();
+        s.advance(true, &frame);
+        s.advance(true, &frame); // 2 speech frames, clears the 40ms minimum
+
+        let mut ev = None;
+        for _ in 0..30 {
+            ev = s.advance(false, &frame);
+            if ev.is_some() {
+                break;
+            }
+        }
+
+        match ev {
+            Some(SegmentEvent::UtteranceEnded(buf)) => {
+                // 2 speech + 30 silence frames were buffered; all but the
+                // short keep-pad of silence should be gone.
+                let expected = (2 + TRAILING_SILENCE_KEEP_FRAMES as usize) * FRAME_SAMPLES;
+                assert_eq!(buf.len(), expected);
+            }
+            other => panic!("expected UtteranceEnded, got {other:?}"),
+        }
+    }
+
+    /// When the wait is shorter than the keep-pad there is nothing to trim —
+    /// the utterance must survive intact rather than being truncated.
+    #[test]
+    fn short_silence_tail_is_left_alone() {
+        let mut s = seg(); // 60ms trailing silence = 3 frames < keep pad
+        let frame = silent_frame();
+        s.advance(true, &frame);
+        s.advance(true, &frame);
+        s.advance(false, &frame);
+        s.advance(false, &frame);
+        match s.advance(false, &frame) {
+            Some(SegmentEvent::UtteranceEnded(buf)) => {
+                assert_eq!(buf.len(), 5 * FRAME_SAMPLES, "nothing should be trimmed");
+            }
+            other => panic!("expected UtteranceEnded, got {other:?}"),
+        }
+    }
+
     #[test]
     fn reset_after_utterance_allows_new_detection() {
         let mut s = seg();
@@ -272,5 +386,61 @@ mod tests {
         assert!(!s.is_in_speech());
         let ev = s.advance(true, &frame);
         assert_eq!(ev, Some(SegmentEvent::SpeechStarted));
+    }
+
+    #[test]
+    fn retune_same_mode_clears_in_progress_state() {
+        let mut s = seg();
+        let frame = silent_frame();
+        s.advance(true, &frame);
+        assert!(s.is_in_speech());
+        s.retune(VadMode::Aggressive, 60, 40);
+        assert!(!s.is_in_speech());
+    }
+
+    /// The actual bug this method exists to fix: retuning must not rebuild
+    /// (and therefore decalibrate) the underlying `Vad` when the mode is
+    /// unchanged — only `trailing_silence_ms`/`min_speech_ms` may legitimately
+    /// change every turn via `/config` hot-reload. Rebuilding on every call
+    /// would reproduce the exact cold-start misfire `retune` is meant to
+    /// avoid. There's no public way to observe `Vad` identity directly, so
+    /// this locks in the field-level contract instead: retuning with the same
+    /// `VadMode` enum value must leave `mode_id` derived from it unchanged.
+    #[test]
+    fn retune_same_mode_does_not_change_mode_id() {
+        let mut s = UtteranceSegmenter::new(VadMode::Quality, 60, 40);
+        let before = s.mode_id;
+        s.retune(VadMode::Quality, 350, 200);
+        assert_eq!(s.mode_id, before);
+    }
+
+    #[test]
+    fn retune_different_mode_changes_mode_id() {
+        let mut s = UtteranceSegmenter::new(VadMode::Quality, 60, 40);
+        let before = s.mode_id;
+        s.retune(VadMode::VeryAggressive, 60, 40);
+        assert_ne!(s.mode_id, before);
+    }
+
+    #[test]
+    fn retune_applies_new_thresholds() {
+        let mut s = UtteranceSegmenter::new(VadMode::Aggressive, 60, 1000); // 1s min speech
+        let frame = silent_frame();
+        s.advance(true, &frame); // 1 speech frame, nowhere near the 1s minimum
+        s.advance(false, &frame);
+        s.advance(false, &frame);
+        assert_eq!(s.advance(false, &frame), None, "silence outlasted a too-short blip");
+        assert!(!s.is_in_speech());
+
+        // Retune to a much shorter minimum, matching what a live /config
+        // change would do between turns.
+        s.retune(VadMode::Aggressive, 60, 20); // 20ms min speech = 1 frame
+        s.advance(true, &frame); // speech_run = 1, already clears the new minimum
+        s.advance(false, &frame);
+        s.advance(false, &frame);
+        match s.advance(false, &frame) {
+            Some(SegmentEvent::UtteranceEnded(_)) => {}
+            other => panic!("expected UtteranceEnded after retune lowered the threshold, got {other:?}"),
+        }
     }
 }

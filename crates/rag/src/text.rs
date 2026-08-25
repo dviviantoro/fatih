@@ -12,13 +12,35 @@ pub fn extract_text(filename: &str, mime_type: &str, bytes: &[u8]) -> Result<Str
         .unwrap_or_default()
         .to_lowercase();
 
-    if ext == "pdf" || mime_type == "application/pdf" {
-        pdf_extract::extract_text_from_mem(bytes).map_err(|e| RagError::Extraction(e.to_string()))
+    let raw = if ext == "pdf" || mime_type == "application/pdf" {
+        pdf_extract::extract_text_from_mem(bytes).map_err(|e| RagError::Extraction(e.to_string()))?
     } else if ext == "txt" || ext == "md" || mime_type.starts_with("text/") {
-        String::from_utf8(bytes.to_vec()).map_err(|e| RagError::Extraction(e.to_string()))
+        String::from_utf8(bytes.to_vec()).map_err(|e| RagError::Extraction(e.to_string()))?
     } else {
-        Err(RagError::UnsupportedFileType(mime_type.to_string()))
-    }
+        return Err(RagError::UnsupportedFileType(mime_type.to_string()));
+    };
+    Ok(sanitize_extracted(&raw))
+}
+
+/// Strips control characters that survive extraction but cannot be sent to
+/// the LLM.
+///
+/// **This is not cosmetic.** `pdf_extract` regularly emits NUL bytes for
+/// glyphs it cannot map — a real 23-chunk PDF ingested here contained 496 of
+/// them across 20 chunks. llama.cpp's chat template goes through a
+/// `CString`, which rejects interior NULs outright, so every affected call
+/// died with `chat template error: nul byte found in provided data`. The
+/// damage was silent and total: per-chunk metadata extraction caught the
+/// error and stored empty metadata (22 of 23 chunks had no summary or
+/// topics), and any later chat that *retrieved* one of those chunks failed
+/// with a 500 instead of answering.
+///
+/// Newline, carriage return and tab are kept — they carry real structure.
+/// Everything else below 0x20, plus DEL, goes.
+fn sanitize_extracted(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\r' || c == '\t')
+        .collect()
 }
 
 /// Minimum number of detected "Q:" markers before text is treated as

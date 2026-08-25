@@ -1,0 +1,11 @@
+-- Intentionally a no-op.
+--
+-- This migration originally tried `REPLACE(text, char(0), '')` to strip the
+-- NUL bytes `pdf_extract` leaves in PDF text. That cannot work: SQLite's
+-- `char(0)` evaluates to the *empty string*, not U+0000, so the statement
+-- reduced to `REPLACE(text, '', '')` and silently changed nothing — it
+-- reported success while leaving all 20 affected chunks untouched.
+--
+-- NUL is not expressible as a SQLite string literal, so the cleanup is done
+-- in Rust instead: see `Db::strip_stored_nuls`, run once per startup.
+SELECT 1;

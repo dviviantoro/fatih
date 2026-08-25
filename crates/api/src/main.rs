@@ -1,6 +1,7 @@
 mod config;
 mod doc;
 mod error;
+mod gguf;
 mod routes;
 mod state;
 mod system_stats;
@@ -51,6 +52,7 @@ fn forward_to_broadcast(
 #[allow(clippy::too_many_arguments)]
 fn spawn_orchestrator(
     wakeword_paths: orchestrator::WakewordPaths,
+    wakeword_on_gpu: bool,
     db: db::Db,
     llm: Arc<llm::ChatEngine>,
     asr: Arc<asr::TranscriptionEngine>,
@@ -80,25 +82,64 @@ fn spawn_orchestrator(
         embedder,
         rag_index,
         wakeword_paths,
+        wakeword_on_gpu,
         mcu: mcu.clone(),
         wake_debounce_frames: 2,
-        trailing_silence_ms: 600,
-        min_speech_ms: 200,
         status_tx: Some(status_tx),
         transcript_tx: Some(transcript_tx),
         response_tx: Some(response_tx),
     };
 
     tokio::spawn(async move {
-        tracing::info!("starting hands-free orchestrator loop");
-        match orchestrator::run(deps, devices, playback).await {
-            Ok(()) => handsfree.set_stopped("hands-free loop exited".to_string()),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "hands-free orchestrator loop stopped (expected if no mic/speaker is attached)"
-                );
-                handsfree.set_stopped(e.to_string());
+        // Supervised, because when this loop exits the robot goes *permanently
+        // deaf* — no wake word, no voice, for the rest of the process's life.
+        // It used to exit on the first error of any kind and log it as
+        // "expected if no mic/speaker is attached", which made a genuine
+        // `CUDNN failure 4000` from the wake-word engine read like a benign
+        // hardware-absent notice.
+        //
+        // An `Audio` error really is the "no mic plugged in" case and is not
+        // worth retrying. Anything else — a transient inference or GPU-memory
+        // failure — is worth another attempt before giving up on voice.
+        const MAX_ATTEMPTS: u32 = 3;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            tracing::info!(attempt, "starting hands-free orchestrator loop");
+            match orchestrator::run(deps.clone(), devices.clone(), Arc::clone(&playback)).await {
+                Ok(()) => {
+                    handsfree.set_stopped("hands-free loop exited".to_string());
+                    return;
+                }
+                Err(e @ orchestrator::OrchestratorError::Audio(_)) => {
+                    tracing::warn!(
+                        error = %e,
+                        "hands-free loop stopped: no usable microphone or speaker. This is \
+                         expected on a machine with no audio hardware attached; check \
+                         `[audio] input_device` in config.toml otherwise."
+                    );
+                    handsfree.set_stopped(e.to_string());
+                    return;
+                }
+                Err(e) if attempt < MAX_ATTEMPTS => {
+                    tracing::error!(
+                        error = %e,
+                        attempt,
+                        "hands-free loop failed — this is NOT a missing-microphone condition. \
+                         Restarting it; the robot is deaf until it comes back."
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(2 * attempt as u64)).await;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        attempts = attempt,
+                        "hands-free loop failed repeatedly and has been given up on. The robot \
+                         will not respond to its wake word until robot-server is restarted."
+                    );
+                    handsfree.set_stopped(e.to_string());
+                    return;
+                }
             }
         }
     })
@@ -143,26 +184,26 @@ async fn connect_mcu(config: &db::AppConfig) -> Option<mcu::McuLink> {
 fn spawn_warmup(
     embedder: Arc<rag::SharedEmbeddingEngine>,
     llm: Arc<llm::ChatEngine>,
+    tts: Arc<tts::SpeechEngine>,
+    voice_styles: Arc<HashMap<String, Arc<tts::Style>>>,
     document_count: usize,
+    rag_idle_unload_seconds: i64,
 ) {
     tokio::spawn(async move {
-        // A model with no documents never routes, so loading the embedder
-        // would be pure waste — that's the case the laziness exists for.
-        if document_count > 0 {
-            let started = std::time::Instant::now();
-            match embedder.embed("warmup".to_string()).await {
-                Ok(_) => tracing::info!(
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "RAG embedding model warmed up (first query no longer pays for this)"
-                ),
-                Err(e) => tracing::warn!(error = %e, "embedding warm-up failed; it will load on first use"),
-            }
-        } else {
-            tracing::info!("no documents ingested; skipping embedding warm-up");
-        }
-
-        // One tiny decode so the first real reply doesn't pay CUDA graph
-        // setup and KV-cache first-touch costs.
+        // Warm-up order is the OPPOSITE of load order, deliberately.
+        //
+        // At *load* time TTS goes first because ORT's allocator is
+        // all-or-nothing and otherwise never gets the GPU at all. At *warm-up*
+        // time the priority inverts, because the two engines fail differently:
+        // llama.cpp calls `abort()` on a CUDA OOM (ggml-cuda.cu's error path)
+        // and takes the whole process with it, while ORT returns a `Result`
+        // that the retry below can absorb. Warming TTS first was observed
+        // doing exactly that — its arena grew to fit a real sentence, then
+        // llama.cpp's first decode could not get its compute buffers and the
+        // server died with `CUDA error: out of memory`.
+        //
+        // So the engine that cannot fail safely goes first and takes what it
+        // needs; the one that can is asked afterwards, and retries.
         let started = std::time::Instant::now();
         let cfg = llm::GenerationConfig {
             max_tokens: 1,
@@ -182,6 +223,94 @@ fn spawn_warmup(
             }
             Err(e) => tracing::warn!(error = %e, "LLM warm-up failed; first reply will be slower"),
         }
+
+        if let Some(style) = voice_styles.values().next().cloned() {
+            let started = std::time::Instant::now();
+            // Retried, because this specific allocation is racy rather than
+            // impossible. The first inference lazily calls `cublasCreate`, and
+            // doing that immediately after llama.cpp has finished claiming its
+            // weights and KV cache reliably lost with `CUBLAS failure 3` — yet
+            // the very next attempt a moment later succeeds. Without the retry
+            // the warm-up silently gave up and the first real sentence paid
+            // ~0.88s instead of ~0.18s.
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                match tts
+                    .synthesize(
+                        &tts::Backend::Local,
+                        // A sentence-length phrase at the default step count,
+                        // not "hi" at one step: cuDNN picks convolution
+                        // algorithms per input shape, so warming a degenerate
+                        // shape leaves the real one cold. With a token warm-up
+                        // the first true sentence still cost 0.88s against a
+                        // 0.20s steady state.
+                        "Hello, this is a warm up sentence.".to_string(),
+                        "en".to_string(),
+                        Arc::clone(&style),
+                        8,
+                        1.0,
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        tracing::info!(
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            attempts = attempt,
+                            "TTS warmed up (first spoken reply no longer pays first-touch)"
+                        );
+                        break;
+                    }
+                    Err(e) if attempt < 4 => {
+                        tracing::debug!(
+                            error = %e,
+                            attempt,
+                            "TTS warm-up attempt failed (GPU memory still settling); retrying"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            attempts = attempt,
+                            "TTS warm-up failed; the first spoken reply will be slower"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
+        // A model with no documents never routes, so loading the embedder
+        // would be pure waste — that's the case the laziness exists for.
+        //
+        // Idle eviction makes this a genuine trade rather than a free win: if
+        // nobody asks a knowledge question within the idle window, warming up
+        // just loads ~450MB and then throws it away again, having spent the
+        // time twice. Warming is still worth it when the window is long enough
+        // to plausibly cover someone actually using the robot after it boots;
+        // below that, skip it and let the first real query pay.
+        const WARMUP_WORTH_IT_ABOVE: i64 = 120;
+        let evicts_too_soon = rag_idle_unload_seconds > 0
+            && rag_idle_unload_seconds < WARMUP_WORTH_IT_ABOVE;
+        if evicts_too_soon {
+            tracing::info!(
+                rag_idle_unload_seconds,
+                "skipping embedding warm-up: the idle window would evict it before first use"
+            );
+        } else if document_count > 0 {
+            let started = std::time::Instant::now();
+            match embedder.embed("warmup".to_string()).await {
+                Ok(_) => tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "RAG embedding model warmed up (first query no longer pays for this)"
+                ),
+                Err(e) => tracing::warn!(error = %e, "embedding warm-up failed; it will load on first use"),
+            }
+        } else {
+            tracing::info!("no documents ingested; skipping embedding warm-up");
+        }
+
     });
 }
 
@@ -295,17 +424,40 @@ fn init_logging() {
 
     // `RUST_LOG` still wins when set, so verbose debugging stays one env var
     // away (e.g. `RUST_LOG=debug`, or `RUST_LOG=info,llama-cpp-2=debug`).
-    let filter = EnvFilter::builder()
+    let mut filter = EnvFilter::builder()
         .with_default_directive(LevelFilter::INFO.into())
         .with_env_var("RUST_LOG")
         .from_env_lossy()
         // Noisy dependencies: only complain when something is actually wrong.
         .add_directive("llama-cpp-2=warn".parse().expect("static directive"))
-        .add_directive("ort=warn".parse().expect("static directive"))
         .add_directive("hyper=warn".parse().expect("static directive"))
         .add_directive("hyper_util=warn".parse().expect("static directive"))
         .add_directive("reqwest=warn".parse().expect("static directive"))
         .add_directive("tower_http=warn".parse().expect("static directive"));
+
+    // `ort::ep` (ort-2.0.0-rc.13's `src/ep/mod.rs::apply_execution_providers`)
+    // logs an ERROR+WARN pair on every ONNX session creation when an
+    // execution provider fails to register. When the CUDA-enabled ONNX
+    // Runtime isn't installed that is expected and already handled (we fall
+    // back to CPU), but it repeats per session — TTS alone creates four —
+    // and reads as a real failure on every startup, so it's silenced by
+    // default.
+    //
+    // **But it is the only report of *why* an EP failed**, so silencing it
+    // unconditionally makes a genuinely broken GPU setup indistinguishable
+    // from a working one. That cost was paid for real: after installing a
+    // CUDA-enabled ONNX Runtime, TTS still ran on CPU and this filter hid
+    // the reason. So the suppression yields whenever `RUST_LOG` mentions
+    // `ort` explicitly — `RUST_LOG=info,ort=debug ./run.sh all` restores
+    // full EP diagnostics without a rebuild.
+    let wants_ort_logs = std::env::var("RUST_LOG")
+        .map(|v| v.contains("ort"))
+        .unwrap_or(false);
+    if !wants_ort_logs {
+        filter = filter
+            .add_directive("ort=warn".parse().expect("static directive"))
+            .add_directive("ort::ep=off".parse().expect("static directive"));
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -331,6 +483,10 @@ fn init_logging() {
 /// just skips the check rather than blocking startup over it.
 fn check_available_memory() {
     const MIN_HEADROOM_KIB: u64 = 3_000_000; // ~2.9GB combined RAM+swap floor
+    /// Real RAM wanted before loading, separate from the RAM+swap floor above:
+    /// roughly the LLM (~2.5GB) plus TTS (~0.4GB) plus working room. Advisory,
+    /// not fatal — see the warning below for why swap can't substitute here.
+    const MIN_GPU_RESIDENT_KIB: u64 = 3_400_000; // ~3.2GB of actual RAM
 
     let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
         tracing::warn!("could not read /proc/meminfo; skipping startup memory check");
@@ -355,6 +511,23 @@ fn check_available_memory() {
         swap_free_mb = swap_free_kib / 1024,
         "startup memory headroom check"
     );
+
+    // Swap deliberately does NOT count toward this one. CUDA allocations are
+    // pinned and non-pageable, so a GPU-resident model can only be backed by
+    // real RAM — no amount of free swap helps it. Counting swap here is what
+    // let the server start cleanly into a state where the LLM fit but TTS
+    // could not get even a 4MB GPU block, and silently ran ~12x slower on the
+    // CPU instead. Warn rather than exit: the CPU fallbacks are real and the
+    // robot still works, just slowly.
+    if mem_available_kib < MIN_GPU_RESIDENT_KIB {
+        tracing::warn!(
+            mem_available_mb = mem_available_kib / 1024,
+            recommended_mb = MIN_GPU_RESIDENT_KIB / 1024,
+            "low free RAM for the GPU-resident models. Swap cannot back GPU memory, so \
+             stages may quietly fall back to the CPU (TTS especially: ~2.5s vs ~0.20s per \
+             sentence). Check what's holding RAM: ps -eo pid,rss,cmd --sort=-rss | head"
+        );
+    }
 
     if headroom_kib < MIN_HEADROOM_KIB {
         tracing::error!(
@@ -472,35 +645,110 @@ async fn main() {
     let llm_on_gpu = startup_config.llm_device != "cpu";
     let stt_on_gpu = startup_config.stt_device != "cpu";
     let tts_on_gpu = startup_config.tts_device != "cpu";
+    let rag_on_gpu = startup_config.rag_device != "cpu";
+    // Opt-IN, not opt-out: this one defaults to CPU. See
+    // `wakeword::WakewordEngine::load_on`.
+    let wakeword_on_gpu = startup_config.wakeword_device == "gpu";
     tracing::info!(
         llm = %startup_config.llm_device,
         stt = %startup_config.stt_device,
         tts = %startup_config.tts_device,
+        rag = %startup_config.rag_device,
+        wakeword = %startup_config.wakeword_device,
         "compute devices for the offline engines"
     );
+
+    // TTS loads FIRST, ahead of the LLM, and that ordering is load-bearing.
+    //
+    // It used to load last and consequently never got the GPU: by then
+    // llama.cpp holds ~2.5GB of this board's shared 7.4GB pool and ORT's
+    // `BFCArena` could not obtain even a 4MB block, so TTS silently fell back
+    // to the CPU — a measured 2.5s per sentence against 0.20s on the GPU.
+    // TTS needs only ~380MB of ONNX weights and its allocator is rigid
+    // (all-or-nothing); llama.cpp is far more accommodating of a tight pool
+    // and degrades gracefully by leaving layers on the CPU via
+    // `n_gpu_layers`. So the inflexible allocator goes first.
+    tracing::info!(dir = %settings.models.tts_model_dir, "loading TTS model");
+    let tts_onnx_dir = Path::new(&settings.models.tts_model_dir).join("onnx");
+    // Retry on the CPU if a GPU load fails. On this board the GPU shares the
+    // 7.4GB system pool with llama.cpp's ~2.5GB of weights and KV cache, so
+    // "TTS won't fit on the GPU" is a routine, recoverable condition — not a
+    // reason to take the whole robot down. It used to `.expect()` here, which
+    // turned a tight-memory moment into a dead server that could not even
+    // serve `/config` for the user to switch the device back.
+    let mut tts_actual_device = if tts_on_gpu { "gpu" } else { "cpu" };
+    let tts_engine = match tts::TtsEngine::load_on(&tts_onnx_dir, tts_on_gpu) {
+        Ok(engine) => engine,
+        Err(e) if tts_on_gpu => {
+            tracing::warn!(
+                error = %e,
+                "TTS failed to load on the GPU; retrying on CPU. Speech will be roughly 12x \
+                 slower per sentence (~2.5s vs ~0.20s). Free memory and restart, or set \
+                 /config's text-to-speech compute device to CPU to silence this."
+            );
+            tts_actual_device = "cpu";
+            match tts::TtsEngine::load_on(&tts_onnx_dir, false) {
+                Ok(engine) => engine,
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to load the TTS model on CPU as well");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the TTS model");
+            std::process::exit(1);
+        }
+    };
+    let tts_engine = Arc::new(tts::SpeechEngine::new(Arc::new(tts::SharedTtsEngine::new(
+        tts_engine,
+    ))));
+    tracing::info!(device = tts_actual_device, "TTS model loaded");
 
     tracing::info!(
         path = %llm_gguf_path,
         device = %startup_config.llm_device,
         "loading LLM model (this can take a while on first load)"
     );
+    // `/config`'s LLM context window. Restart-only, like the model path
+    // and device right above it. `get_config` already clamps this to a
+    // sane range, so the fallback only covers a 0 slipping through.
+    let llm_n_ctx = NonZeroU32::new(startup_config.llm_n_ctx as u32)
+        .unwrap_or_else(|| NonZeroU32::new(2048).expect("2048 is nonzero"));
+    // 0 offloaded layers == run entirely on the CPU cores.
     let llm_engine = match llm::LlmEngine::load(
         Path::new(&llm_gguf_path),
-        // 0 offloaded layers == run entirely on the CPU cores.
         if llm_on_gpu { 999 } else { 0 },
-        NonZeroU32::new(4096).expect("4096 is nonzero"),
+        llm_n_ctx,
     ) {
         Ok(engine) => engine,
-        Err(e) => {
-            // The GPU shares system RAM on Jetson, so "out of memory" here
-            // usually means another process is holding it, not that the
-            // model is too big for the board.
-            tracing::error!(
+        // Same reasoning as the TTS fallback above: on this board the GPU
+        // shares one pool with everything else, so "the KV cache would not
+        // fit" is a memory-pressure condition, not a broken install. This
+        // used to `std::process::exit(1)` and really did take the whole
+        // server down — leaving no `/config` to change the device from, which
+        // is the worst possible response to a recoverable shortage.
+        Err(e) if llm_on_gpu => {
+            tracing::warn!(
                 error = %e,
-                "failed to load the LLM model. On this board the GPU shares system RAM, so \
-                 this is most often caused by another process still holding memory — check \
-                 with: ps -eo pid,rss,cmd --sort=-rss | head"
+                "LLM failed to load on the GPU (usually memory pressure — the GPU shares \
+                 system RAM on this board); retrying on CPU. Replies will be markedly \
+                 slower. Free memory and restart, or lower /config's LLM context window."
             );
+            match llm::LlmEngine::load(Path::new(&llm_gguf_path), 0, llm_n_ctx) {
+                Ok(engine) => engine,
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        "failed to load the LLM model on CPU as well — check what is holding \
+                         memory: ps -eo pid,rss,cmd --sort=-rss | head"
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the LLM model");
             std::process::exit(1);
         }
     };
@@ -514,28 +762,65 @@ async fn main() {
         path = %whisper_model_path,
         "starting whisper-server for ASR"
     );
-    let asr_engine = asr::AsrEngine::load(
+    // Same reasoning as the TTS and LLM fallbacks above, and the same failure
+    // this used to cause: a bigger whisper model (small/medium/turbo) asks the
+    // CUDA allocator for its KV and compute buffers *after* TTS and the LLM
+    // have taken theirs, so on this shared 7.4GB pool it is the stage most
+    // likely to be refused. `.expect()` here turned that recoverable shortage
+    // into a panic that killed the whole server — leaving no `/config` to pick
+    // a smaller model from, which is exactly the model-switching workflow the
+    // STT tab's dropdown exists for. Degrade to CPU instead and say so.
+    let asr_engine = match asr::AsrEngine::load(
         Path::new(&settings.models.whisper_server_bin),
         Path::new(&whisper_model_path),
         settings.models.whisper_server_port,
         stt_on_gpu,
     )
     .await
-    .expect("failed to start whisper-server");
+    {
+        Ok(engine) => engine,
+        Err(e) if stt_on_gpu => {
+            tracing::warn!(
+                error = %e,
+                "whisper-server failed to start on the GPU (usually memory pressure — the \
+                 GPU shares system RAM on this board); retrying on CPU. Transcription will \
+                 be markedly slower, especially for models above `base`. Pick a smaller ASR \
+                 or LLM model in /config, or free memory and restart."
+            );
+            // The failed child is killed as its `Child` drops (`kill_on_drop`),
+            // but that is asynchronous — give the port a moment to be released
+            // before rebinding it.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            match asr::AsrEngine::load(
+                Path::new(&settings.models.whisper_server_bin),
+                Path::new(&whisper_model_path),
+                settings.models.whisper_server_port,
+                false,
+            )
+            .await
+            {
+                Ok(engine) => engine,
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        "failed to start whisper-server on CPU as well — check the model and \
+                         binary paths in config.toml, and what is holding memory: \
+                         ps -eo pid,rss,cmd --sort=-rss | head"
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to start whisper-server");
+            std::process::exit(1);
+        }
+    };
     // Wrapped in a dispatcher so a turn can be transcribed by OpenRouter
     // instead; the local whisper-server keeps running either way, and stays
     // reachable via `.local()` (the `/monitor` page needs its pid).
     let asr_engine = Arc::new(asr::TranscriptionEngine::new(Arc::new(asr_engine)));
     tracing::info!("ASR (whisper-server) ready");
-
-    tracing::info!(dir = %settings.models.tts_model_dir, "loading TTS model");
-    let tts_onnx_dir = Path::new(&settings.models.tts_model_dir).join("onnx");
-    let tts_engine =
-        tts::TtsEngine::load_on(&tts_onnx_dir, tts_on_gpu).expect("failed to load TTS model");
-    let tts_engine = Arc::new(tts::SpeechEngine::new(Arc::new(tts::SharedTtsEngine::new(
-        tts_engine,
-    ))));
-    tracing::info!("TTS model loaded");
 
     let (voices, voice_styles) = discover_voices(&settings.models.tts_model_dir);
     tracing::info!(count = voices.len(), "discovered voice styles");
@@ -567,6 +852,7 @@ async fn main() {
     let embedder = Arc::new(rag::SharedEmbeddingEngine::new_lazy(
         Path::new(&embedding_model_path).to_path_buf(),
         Path::new(&settings.models.embedding_tokenizer_path).to_path_buf(),
+        rag_on_gpu,
     ));
     tracing::info!(
         path = %embedding_model_path,
@@ -593,7 +879,51 @@ async fn main() {
     // Loading it here instead costs nothing at steady state — the GPU is idle
     // right after startup — and keeps the laziness benefit for a robot with
     // no documents at all, which still never pays for it.
-    spawn_warmup(Arc::clone(&embedder), Arc::clone(&llm_engine), rag_index.read().await.document_count());
+    spawn_warmup(
+        Arc::clone(&embedder),
+        Arc::clone(&llm_engine),
+        Arc::clone(&tts_engine),
+        Arc::clone(&voice_styles),
+        rag_index.read().await.document_count(),
+        startup_config.rag_idle_unload_seconds,
+    );
+
+    // Give the RAG embedding model's ~450MB back when nobody is asking
+    // knowledge questions. Lazy loading kept plain conversation from ever
+    // paying for it; this also stops a single question from pinning it for the
+    // rest of the process's life. See `SharedEmbeddingEngine::unload_if_idle`.
+    if startup_config.rag_idle_unload_seconds > 0 {
+        let embedder_reaper = Arc::clone(&embedder);
+        let db_reaper = db.clone();
+        tokio::spawn(async move {
+            // Checked far more often than the window itself so the actual
+            // unload lands close to the deadline rather than up to a whole
+            // window late, while still being a no-op lock-and-compare.
+            const TICK: std::time::Duration = std::time::Duration::from_secs(15);
+            loop {
+                tokio::time::sleep(TICK).await;
+                // Re-read per tick rather than capturing the startup value:
+                // this is one of the few settings that genuinely is
+                // hot-reloadable, since nothing about it is baked into a
+                // loaded model.
+                let idle_secs = match db_reaper.get_config().await {
+                    Ok(c) => c.rag_idle_unload_seconds,
+                    Err(_) => continue,
+                };
+                if idle_secs <= 0 {
+                    continue;
+                }
+                let idle = std::time::Duration::from_secs(idle_secs as u64);
+                if embedder_reaper.unload_if_idle(idle) {
+                    tracing::info!(
+                        idle_secs,
+                        "unloaded the RAG embedding model after idle; it will reload on the \
+                         next knowledge-base query"
+                    );
+                }
+            }
+        });
+    }
 
     let wakeword_dir = Path::new(&settings.models.wakeword_model_dir);
     let wakeword_paths = orchestrator::WakewordPaths {
@@ -658,6 +988,7 @@ async fn main() {
         match physical_playback.clone() {
             Some(playback) => Some(spawn_orchestrator(
                 wakeword_paths.clone(),
+                wakeword_on_gpu,
                 db.clone(),
                 Arc::clone(&llm_engine),
                 Arc::clone(&asr_engine),
@@ -694,8 +1025,8 @@ async fn main() {
     } else {
         run_web_server(
             settings, addr, listener, db, llm_engine, asr_engine, tts_engine, voice_styles,
-            orchestrator_status, embedder, rag_index, wakeword_paths, handsfree_transcript,
-            handsfree_response, handsfree, physical_playback, mcu_link,
+            tts_actual_device, orchestrator_status, embedder, rag_index, wakeword_paths,
+            wakeword_on_gpu, handsfree_transcript, handsfree_response, handsfree, physical_playback, mcu_link,
         )
         .await;
     }
@@ -727,10 +1058,14 @@ async fn run_web_server(
     asr_engine: Arc<asr::TranscriptionEngine>,
     tts_engine: Arc<tts::SpeechEngine>,
     voice_styles: Arc<HashMap<String, Arc<tts::Style>>>,
+    // Device the TTS engine actually loaded on, which can differ from the
+    // configured one after a GPU-memory fallback — see `AppState`.
+    tts_actual_device: &'static str,
     orchestrator_status: tokio::sync::broadcast::Sender<orchestrator::State>,
     embedder: Arc<rag::SharedEmbeddingEngine>,
     rag_index: Arc<tokio::sync::RwLock<rag::RetrievalIndex>>,
     wakeword_paths: orchestrator::WakewordPaths,
+    wakeword_on_gpu: bool,
     handsfree_transcript: tokio::sync::broadcast::Sender<String>,
     handsfree_response: tokio::sync::broadcast::Sender<String>,
     handsfree: Arc<state::HandsFreeStatus>,
@@ -749,10 +1084,12 @@ async fn run_web_server(
         asr: asr_engine,
         tts: tts_engine,
         voice_styles,
+        tts_device_in_use: tts_actual_device,
         orchestrator_status,
         embedder,
         rag_index,
         wakeword_paths,
+        wakeword_on_gpu,
         tls_port: settings.server.tls_port,
         handsfree_transcript,
         handsfree_response,
@@ -787,11 +1124,27 @@ async fn run_web_server(
         )
         .route(
             "/api/documents",
-            get(routes::documents::list_documents).post(routes::documents::upload_document),
+            get(routes::documents::list_documents)
+                .post(routes::documents::upload_document)
+                // Scoped to this one route rather than the whole router: only
+                // document upload has any business accepting a body this size,
+                // and axum's 2MB default silently rejected every real PDF with
+                // an unhelpful multipart parse error.
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    routes::documents::MAX_UPLOAD_BYTES,
+                )),
         )
         .route(
             "/api/documents/{id}",
             get(routes::documents::get_document).delete(routes::documents::delete_document),
+        )
+        .route(
+            "/api/documents/{id}/reingest",
+            post(routes::documents::reingest_document),
+        )
+        .route(
+            "/api/documents/{id}/file",
+            get(routes::documents::get_document_file),
         )
         .route(
             "/api/documents/{id}/extracted",
@@ -812,6 +1165,10 @@ async fn run_web_server(
             post(routes::voices::preview_voice),
         )
         .route("/api/system", get(routes::system::get_system_stats))
+        .route(
+            "/api/system/restart",
+            axum::routing::post(routes::system::restart_server),
+        )
         .route("/api/mcu/ports", get(routes::mcu::list_ports))
         .route("/api/mcu/test", post(routes::mcu::test_movement))
         .route(
@@ -848,9 +1205,9 @@ async fn run_web_server(
             }),
         )
         .route(
-            "/handsfree",
+            "/headless",
             get(|| async {
-                axum::response::Html(include_str!("../../../web/static/handsfree.html"))
+                axum::response::Html(include_str!("../../../web/static/headless.html"))
             }),
         )
         .route(

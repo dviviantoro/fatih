@@ -68,10 +68,37 @@ pub struct AppConfig {
     pub wake_threshold: f64,
     pub rag_document_similarity_threshold: f64,
     pub rag_chunk_top_k: i64,
+    /// Words per document chunk at ingestion. Smaller chunks retrieve more
+    /// precisely *and* shrink the prompt the model must read before it can
+    /// start answering — prefill scales linearly with tokens, and prefill is
+    /// most of the gap between the user finishing and the robot speaking.
+    /// **Restart-free but re-ingestion-gated**: existing chunks keep the
+    /// boundaries they were created with.
+    pub rag_chunk_words: i64,
+    /// Overlap between consecutive chunks, in words. Keep near 20% of
+    /// [`Self::rag_chunk_words`]: at small chunk sizes a fact spans a
+    /// boundary far more often, and too little overlap loses it entirely.
+    pub rag_chunk_overlap_words: i64,
     /// Playback gain applied to everything sent to the speaker (1.0 =
     /// unchanged, 0.0 = mute). Read fresh on every wake, same as
     /// `tts_voice` (see `orchestrator::play_ack`'s hot-reload note).
     pub speaker_volume: f64,
+    /// Digital gain applied to everything captured from the mic (1.0 =
+    /// unchanged), before VAD/wake-word/ASR ever see it. Applied once per
+    /// wake, same as `speaker_volume`.
+    ///
+    /// **Default 1.0, and raise it only with evidence.** The measured
+    /// reference for this deployment's mic is real speech peaking at
+    /// ~13821/32767 (42% of full scale) with no gain at all — already
+    /// ideal for whisper — while its *silence* floor sits at ~200. Gain
+    /// above ~2x therefore mostly amplifies noise, and does two specific
+    /// kinds of damage: it clips real speech into distortion that ASR
+    /// reads as `[BLANK_AUDIO]`, and it lifts the noise floor enough that
+    /// webrtc-vad never sees an end-of-utterance, so segments run past
+    /// `IDLE_ASR_MAX_SECS` and get dropped — silently disabling the
+    /// ASR wake-phrase path. Check `data/debug_last_*.wav` peaks before
+    /// changing this.
+    pub mic_gain: f64,
     /// Absolute path to a `.gguf` file to load instead of `config.toml`'s
     /// `[models] llm_gguf_path`. Empty = use the config.toml default. Model
     /// paths are explicitly NOT hot-reloadable (CLAUDE.md) — this takes
@@ -84,9 +111,11 @@ pub struct AppConfig {
     ///
     /// **Selecting `"openrouter"` sends prompts, conversation history, and any
     /// retrieved document excerpts off the device** — it is the one setting
-    /// that opts out of this platform's offline guarantee. Selecting it
-    /// without both a key and a model falls back to local at runtime; see
-    /// `llm::Backend::from_config`.
+    /// that opts out of this platform's offline guarantee. Selecting a cloud
+    /// provider without both a key and a model falls back to local at
+    /// runtime; see `llm::Backend::from_config`.
+    ///
+    /// One of `"local"`, `"openrouter"`, or `"groq"`.
     pub llm_backend: String,
     /// OpenRouter API key. **Never serialized** — `GET /api/config` exposes
     /// only [`Self::openrouter_api_key_set`] and
@@ -107,6 +136,19 @@ pub struct AppConfig {
     /// `"anthropic/claude-3.5-sonnet"`. Only meaningful when
     /// [`Self::llm_backend`] is `"openrouter"`.
     pub openrouter_model: String,
+    /// Groq API key. Never serialized, same as the OpenRouter one — only
+    /// [`Self::groq_api_key_set`] / [`Self::groq_api_key_hint`] reach the
+    /// browser. Kept separate from OpenRouter's so both can be configured at
+    /// once and switching providers costs nothing.
+    #[serde(skip_serializing)]
+    pub groq_api_key: String,
+    #[serde(default)]
+    pub groq_api_key_set: bool,
+    #[serde(default)]
+    pub groq_api_key_hint: String,
+    /// Groq model id, e.g. `"llama-3.3-70b-versatile"`. Only meaningful when
+    /// [`Self::llm_backend`] is `"groq"`.
+    pub groq_model: String,
     /// Which engine transcribes speech: `"local"` (the bundled
     /// `whisper-server`, the default) or `"openrouter"`.
     ///
@@ -166,6 +208,86 @@ pub struct AppConfig {
     pub stt_device: String,
     /// Compute device for the offline text-to-speech engine. Restart-only.
     pub tts_device: String,
+    /// Sampling temperature for the offline LLM. Higher = more varied,
+    /// lower = more repetitive but more predictable. Read fresh per turn.
+    pub llm_temperature: f64,
+    /// Nucleus-sampling cutoff for the offline LLM. Read fresh per turn.
+    pub llm_top_p: f64,
+    /// Initial sampling temperature for the offline speech-to-text engine.
+    /// 0.0 is greedy decoding and the right default. Raising it makes whisper
+    /// less likely to lock into a repetition loop on hard audio (the failure
+    /// mode that makes a big model emit the same sentence three times), at the
+    /// cost of transcribing more loosely. Read fresh on every transcription.
+    ///
+    /// This is whisper's *initial* temperature, not its fallback increment —
+    /// the ladder stays disabled in `asr::transcribe_raw`, because retrying up
+    /// to six full decodes is an unbounded latency spike mid-conversation.
+    pub asr_temperature: f64,
+    /// Seconds the RAG embedding model may sit unused before it is dropped
+    /// from memory, to be reloaded on the next knowledge-base query. 0 keeps
+    /// it resident forever once loaded.
+    ///
+    /// Lazy loading alone only kept plain conversation from paying for
+    /// retrieval; one knowledge question pinned ~450MB for the life of the
+    /// process. Reloading costs about a second, once, and only when a
+    /// knowledge question follows a long gap.
+    pub rag_idle_unload_seconds: i64,
+    /// Share of the 7.4GB pool `/config`'s Memory tab treats as the ceiling.
+    ///
+    /// Not 100% on purpose: the last few hundred megabytes are not usable in
+    /// practice on this board, because a GPU allocation that cannot be
+    /// satisfied does not fail loudly — it silently drops the stage to the
+    /// CPU, and TTS pays ~12x per sentence for that.
+    pub memory_budget_percent: i64,
+    /// Hard cap on reply length for **typed** chat, where a longer on-screen
+    /// answer costs nothing but time to read. See
+    /// [`Self::llm_voice_max_tokens`] for the spoken path, which is capped
+    /// much lower on purpose.
+    pub llm_max_tokens: i64,
+    /// Hard cap on reply length for **spoken** replies. Deliberately well
+    /// below [`Self::llm_max_tokens`]: at ~20-30 tokens/sec on this board a
+    /// 512-token answer is 15-25s of generation before TTS even starts, and
+    /// a spoken answer that long is a genuinely long wait. Only shortens the
+    /// worst case — normal short answers stop well before either cap.
+    pub llm_voice_max_tokens: i64,
+    /// llama.cpp context window. Bigger fits more conversation history and
+    /// retrieved document text, but the KV cache grows with it, and on this
+    /// board's shared 7.4GB pool that memory comes straight out of what the
+    /// other engines can use. **Restart-only** — fixed when the model loads.
+    pub llm_n_ctx: i64,
+    /// Diffusion denoising steps for TTS synthesis. A real quality/speed
+    /// tradeoff: fewer steps measurably changes how the audio *sounds*, not
+    /// just how long it takes. Listen before lowering it.
+    pub tts_steps: i64,
+    /// Diffusion steps for the **first** chunk of a reply only.
+    ///
+    /// Synthesis cost is dominated by these steps (the vector estimator runs
+    /// once per step, sequentially). The first chunk is the one the user is
+    /// actually waiting on — every later chunk is synthesized while the
+    /// previous one plays, so its cost is hidden. Lowering this alone buys
+    /// back time-to-first-audio while leaving the bulk of the reply at full
+    /// quality.
+    pub tts_first_chunk_steps: i64,
+    /// Speech rate multiplier (>1.0 = faster). Unlike [`Self::tts_steps`]
+    /// this only affects pacing, not the character of the voice, so it's a
+    /// comparatively safe lever for "don't make me wait as long".
+    pub tts_speed: f64,
+    /// Compute device for the wake-word detector. **Defaults to `"cpu"`**,
+    /// unlike every other stage.
+    ///
+    /// Its three models total ~2.7MB, far too small to benefit from the GPU,
+    /// while the CUDA execution provider lazily creates cuBLAS and cuDNN
+    /// handles that reserve much more memory than the models do. Under the
+    /// memory pressure of a loaded LLM + TTS that reservation failed with
+    /// `CUDNN failure 4000` and took the entire hands-free loop with it.
+    /// Restart-only, like the other device settings.
+    pub wakeword_device: String,
+    /// Compute device for the RAG embedding model. Restart-only — like the
+    /// other `*_device` fields, this is read once at startup when
+    /// `SharedEmbeddingEngine` is constructed; the model itself still loads
+    /// lazily on first knowledge-base use (see `rag::SharedEmbeddingEngine`).
+    /// GPU falls back to CPU on its own if CUDA is unavailable.
+    pub rag_device: String,
     /// How many recent user+assistant exchanges to replay into the prompt,
     /// so the assistant follows the thread of a conversation instead of
     /// answering each utterance cold. Applies to every path (typed chat,
@@ -205,11 +327,46 @@ pub struct AppConfig {
     /// close-talking speech, but rejects room noise hardest). Read fresh on
     /// every wake, same as `speaker_volume`.
     pub vad_mode: String,
+    /// How much continuous silence (ms) must follow speech before the robot
+    /// decides the utterance is over.
+    ///
+    /// This is dead air on **every** turn — transcription, retrieval and
+    /// generation all wait on it — so it sets the floor on how fast the robot
+    /// can possibly reply. Default 350ms, down from a previously hardcoded
+    /// 600ms. Raise it if the robot cuts you off when you pause mid-sentence;
+    /// lower it if replies feel laggy. Read fresh each turn, so changes take
+    /// effect without a restart.
+    pub vad_trailing_silence_ms: i64,
+    /// Minimum accumulated speech (ms) before trailing silence is allowed to
+    /// end an utterance — what stops a cough or a door from being treated as
+    /// a question. Only meaningful alongside
+    /// [`Self::vad_trailing_silence_ms`].
+    pub vad_min_speech_ms: i64,
     /// What the robot says the instant it wakes, before it has heard the
     /// question. Synthesized once per voice and cached (see
     /// `orchestrator::play_ack`), so changing this takes effect on the next
     /// wake, not immediately.
     pub ack_phrase: String,
+    /// Play a short filler while the knowledge base is searched and the prompt
+    /// is prefilled.
+    ///
+    /// It does not make the answer arrive sooner — it fills the silence so the
+    /// gap stops *feeling* like waiting, which is what turn-taking comfort
+    /// actually depends on. Deliberately limited to knowledge-base turns: on a
+    /// fast reply there is no gap to cover and it would just be a verbal tic.
+    pub backchannel_enabled: bool,
+    /// What that filler says, when only one phrase is configured. Superseded
+    /// by [`Self::backchannel_phrases`] and kept only so a deployment that
+    /// customized this before migration 0023 doesn't silently revert to the
+    /// stock list; [`Self::backchannel_variants`] resolves the two.
+    pub backchannel_phrase: String,
+    /// Newline-separated filler phrases, chosen from at random per turn. One
+    /// phrase repeated every time is a verbal tic — the thing migration 0022
+    /// set out to avoid — so variety is what keeps it sounding like thinking
+    /// rather than a stuck recording. Synthesized once *per phrase* and
+    /// cached, so the variety costs one extra synthesis per distinct phrase
+    /// and nothing thereafter.
+    pub backchannel_phrases: String,
     /// Comma-separated list of words the ASR transcript should be
     /// fuzzy-snapped to, for vocabulary the robot hears often but whisper
     /// keeps misspelling (e.g. "Tazakka" catching "tajaka"/"tazaja"/...).
@@ -235,6 +392,43 @@ pub struct AppConfig {
     /// alias the slower ASR-backup path also wakes on, fuzzy-matched the
     /// same forgiving way "fatih" itself is. Defaults to `"fatih"`.
     pub wake_phrase: String,
+}
+
+/// Resolves the newline-separated filler list against the pre-0023 singular
+/// phrase.
+///
+/// Blank lines are dropped and each line trimmed, so the `/config` textarea
+/// can be edited casually (trailing newline, stray indentation) without
+/// producing an empty phrase that would synthesize to silence. Falls back to
+/// `singular` when the list is empty, which is what preserves a phrase
+/// customized before the list existed.
+///
+/// A free function rather than only a method so it can be tested without
+/// constructing a whole [`AppConfig`] — the struct deliberately has no
+/// `Default`, since an all-empty config is not a meaningful state and
+/// deriving one would let a missing field silently pass as valid.
+pub fn filler_variants<'a>(phrases: &'a str, singular: &'a str) -> Vec<&'a str> {
+    let listed: Vec<&str> = phrases
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if !listed.is_empty() {
+        return listed;
+    }
+    let single = singular.trim();
+    if single.is_empty() {
+        Vec::new()
+    } else {
+        vec![single]
+    }
+}
+
+impl AppConfig {
+    /// The filler phrases to choose from. See [`filler_variants`].
+    pub fn backchannel_variants(&self) -> Vec<&str> {
+        filler_variants(&self.backchannel_phrases, &self.backchannel_phrase)
+    }
 }
 
 /// The only default-language choices exposed in `/config` — kept in sync
@@ -271,7 +465,10 @@ pub struct AppConfigUpdate {
     pub wake_threshold: Option<f64>,
     pub rag_document_similarity_threshold: Option<f64>,
     pub rag_chunk_top_k: Option<i64>,
+    pub rag_chunk_words: Option<i64>,
+    pub rag_chunk_overlap_words: Option<i64>,
     pub speaker_volume: Option<f64>,
+    pub mic_gain: Option<f64>,
     pub llm_model_path: Option<String>,
     pub embedding_model_path: Option<String>,
     pub asr_model_path: Option<String>,
@@ -291,6 +488,16 @@ pub struct AppConfigUpdate {
     pub llm_device: Option<String>,
     pub stt_device: Option<String>,
     pub tts_device: Option<String>,
+    pub rag_device: Option<String>,
+    pub wakeword_device: Option<String>,
+    pub llm_temperature: Option<f64>,
+    pub llm_top_p: Option<f64>,
+    pub llm_max_tokens: Option<i64>,
+    pub llm_voice_max_tokens: Option<i64>,
+    pub llm_n_ctx: Option<i64>,
+    pub tts_steps: Option<i64>,
+    pub tts_first_chunk_steps: Option<i64>,
+    pub tts_speed: Option<f64>,
     /// A new API key to store. An **empty string means "leave the stored key
     /// alone"**, so saving the config form without retyping the secret does
     /// not wipe it. Use [`Self::clear_openrouter_api_key`] to actually remove it.
@@ -299,11 +506,22 @@ pub struct AppConfigUpdate {
     /// [`Self::openrouter_api_key`] precisely so that "I didn't retype it" and
     /// "I want it gone" can't be confused for one another.
     pub clear_openrouter_api_key: Option<bool>,
+    pub groq_api_key: Option<String>,
+    pub clear_groq_api_key: Option<bool>,
+    pub groq_model: Option<String>,
     pub conversation_memory_turns: Option<i64>,
     pub conversation_resume_minutes: Option<i64>,
     pub extraction_prompt: Option<String>,
     pub vad_mode: Option<String>,
+    pub vad_trailing_silence_ms: Option<i64>,
+    pub vad_min_speech_ms: Option<i64>,
     pub ack_phrase: Option<String>,
+    pub backchannel_enabled: Option<bool>,
+    pub backchannel_phrase: Option<String>,
+    pub backchannel_phrases: Option<String>,
+    pub asr_temperature: Option<f64>,
+    pub rag_idle_unload_seconds: Option<i64>,
+    pub memory_budget_percent: Option<i64>,
     pub vocabulary_hints: Option<String>,
     pub default_language: Option<String>,
     pub wake_phrase: Option<String>,
@@ -524,5 +742,48 @@ mod tests {
     #[test]
     fn empty_history_is_fine() {
         assert!(history_window(&[], 8).is_empty());
+    }
+
+    #[test]
+    fn filler_list_is_split_per_line() {
+        assert_eq!(
+            filler_variants("Baiklah\nSebentar\nOke sebentar", "ignored"),
+            ["Baiklah", "Sebentar", "Oke sebentar"]
+        );
+    }
+
+    #[test]
+    fn filler_list_drops_blank_lines_and_trims() {
+        // A textarea edited by hand grows stray blank lines and indentation;
+        // an empty phrase would synthesize to silence rather than error.
+        assert_eq!(
+            filler_variants("  Baiklah  \n\n\n   \nSebentar\n", "ignored"),
+            ["Baiklah", "Sebentar"]
+        );
+    }
+
+    /// The compatibility path: a deployment that customized the single
+    /// `backchannel_phrase` before migration 0023 must keep hearing its own
+    /// wording, not silently revert to the stock list.
+    #[test]
+    fn filler_falls_back_to_the_pre_0023_single_phrase() {
+        assert_eq!(filler_variants("", "Tunggu sebentar ya"), ["Tunggu sebentar ya"]);
+    }
+
+    #[test]
+    fn filler_falls_back_when_the_list_is_only_whitespace() {
+        assert_eq!(filler_variants("   \n\n  ", "Sebentar"), ["Sebentar"]);
+    }
+
+    /// Both empty means the feature is off — `play_backchannel` returns early
+    /// rather than synthesizing an empty string.
+    #[test]
+    fn filler_is_empty_when_nothing_is_configured() {
+        assert!(filler_variants("", "   ").is_empty());
+    }
+
+    #[test]
+    fn filler_list_wins_over_the_single_phrase() {
+        assert_eq!(filler_variants("Baiklah", "Sebentar ya"), ["Baiklah"]);
     }
 }

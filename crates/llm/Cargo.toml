@@ -10,6 +10,10 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 llama-cpp-2 = { version = "0.1.152", features = ["cuda"] }
+# Only for the `llama_flash_attn_type` constants, which `llama-cpp-2` takes by
+# value in `with_flash_attention_policy` but does not re-export. Same version
+# as the one llama-cpp-2 itself depends on, so this adds no extra build.
+llama-cpp-sys-2 = { version = "0.1.152", features = ["cuda"] }
 encoding_rs = "0.8"
 # `rustls-tls` rather than the default native-tls: OpenRouter is HTTPS-only and
 # rustls avoids depending on a system OpenSSL build on aarch64. `stream` is

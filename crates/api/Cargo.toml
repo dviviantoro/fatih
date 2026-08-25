@@ -8,6 +8,7 @@ name = "robot-server"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

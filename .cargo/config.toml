@@ -14,3 +14,17 @@ CMAKE_CUDA_ARCHITECTURES = "87"
 # comment for what breaks without it.
 ORT_LIB_LOCATION = "/usr/local/lib"
 ORT_PREFER_DYNAMIC_LINK = "1"
+
+# llama-cpp-sys-2's build.rs uses bindgen, which needs a real libclang.so —
+# not present on a stock JetPack image (no `libclang-15-dev`/`libclang-dev`
+# package installed by default), so `cargo build` fails at "Unable to find
+# libclang" before it ever reaches CUDA compilation. The clean fix is
+# `sudo apt-get install -y libclang-15-dev` (matches this board's installed
+# libllvm15; README's suggested `libclang-20-dev` doesn't exist in the
+# Ubuntu 22.04/jammy apt repos this board uses) — after that, these two
+# lines are redundant but harmless. Until then, this points bindgen at the
+# libclang.so bundled with the `libclang` PyPI wheel (already present here
+# from an unrelated Python toolchain) plus gcc's own freestanding headers,
+# which that wheel doesn't ship, for stdbool.h/stddef.h/etc.
+LIBCLANG_PATH = "/home/jetson/.local/lib/python3.10/site-packages/clang/native"
+BINDGEN_EXTRA_CLANG_ARGS = "-idirafter /usr/lib/gcc/aarch64-linux-gnu/11/include"

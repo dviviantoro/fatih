@@ -18,6 +18,12 @@ pub enum ApiError {
     NotFound { message: String, code: &'static str },
     #[error("{0}")]
     UnsupportedMediaType(String),
+    /// The request body exceeded the route's configured limit. Distinct from
+    /// `BadRequest` because the multipart extractor reports an over-limit body
+    /// as an opaque "Error parsing `multipart/form-data` request", which tells
+    /// the user nothing about the actual problem.
+    #[error("{0}")]
+    PayloadTooLarge(String),
     #[error("{0}")]
     Internal(String),
     /// An upstream service this server depends on failed or was unreachable
@@ -43,6 +49,10 @@ impl IntoResponse for ApiError {
             ApiError::UnsupportedMediaType(_) => (
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "UNSUPPORTED_MEDIA_TYPE".to_string(),
+            ),
+            ApiError::PayloadTooLarge(_) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "PAYLOAD_TOO_LARGE".to_string(),
             ),
             ApiError::Internal(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,

@@ -47,7 +47,12 @@ pub fn preprocess_text(text: &str, lang: &str) -> Result<String, TtsError> {
         return Err(TtsError::InvalidLanguage(lang.to_string()));
     }
 
-    let mut text: String = text.nfkd().collect();
+    // Speech normalization runs first, on the raw model output: markdown
+    // removed and digits spelled out before anything else touches the string.
+    // See `crate::normalize` for why this cannot be left to the system prompt.
+    let normalized = crate::normalize::normalize(text, lang);
+
+    let mut text: String = normalized.nfkd().collect();
     text = EMOJI_RE.replace_all(&text, "").to_string();
 
     let replacements = [

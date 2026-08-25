@@ -30,8 +30,12 @@ use tokio::time::{sleep, Instant};
 pub enum AsrError {
     #[error("failed to spawn whisper-server: {0}")]
     Spawn(String),
-    #[error("whisper-server did not become ready in time")]
-    NotReady,
+    /// Carries whisper-server's own last words. Without them this is an
+    /// unactionable "it didn't start" — the subprocess writes the real reason
+    /// (missing model file, CUDA out of memory, port already bound) to stderr
+    /// and then exits, and startup used to discard all of it.
+    #[error("whisper-server did not become ready in time.{0}")]
+    NotReady(String),
     #[error("failed to encode audio: {0}")]
     Encode(String),
     #[error("transcription request failed: {0}")]
@@ -143,8 +147,24 @@ impl AsrEngine {
             .arg(port.to_string())
             .arg("--language")
             .arg("auto")
+            // whisper-server defaults to `min(4, hardware_concurrency)`, which
+            // leaves two of this board's six cores idle during transcription.
+            // Startup-only — unlike the decode parameters, it cannot be set
+            // per request.
+            .arg("--threads")
+            .arg(
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .to_string(),
+            )
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            // Captured rather than discarded: whisper-server reports why it
+            // failed here and then exits, so throwing this away turns every
+            // startup problem into a bare "did not become ready in time".
+            // stdout stays null — that is the per-request transcription
+            // chatter, which is genuinely noise.
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         // `kill_on_drop` only fires if this process unwinds normally and the
@@ -177,7 +197,30 @@ impl AsrEngine {
             cmd.arg("--no-gpu");
         }
 
-        let child = cmd.spawn().map_err(|e| AsrError::Spawn(e.to_string()))?;
+        let mut child = cmd.spawn().map_err(|e| AsrError::Spawn(e.to_string()))?;
+
+        // Drain stderr into a bounded tail, so a failure to start can report
+        // what whisper-server actually said. Draining also matters on its own:
+        // a piped stream nobody reads fills its pipe buffer and blocks the
+        // child, which would be a hang rather than an error.
+        let stderr_tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail = std::sync::Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                use tokio::io::AsyncBufReadExt;
+                let mut lines = tokio::io::BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::debug!(target: "whisper_server", "{line}");
+                    if let Ok(mut tail) = tail.lock() {
+                        if tail.len() >= 20 {
+                            tail.pop_front();
+                        }
+                        tail.push_back(line);
+                    }
+                }
+            });
+        }
 
         let base_url = format!("http://127.0.0.1:{port}");
         let client = reqwest::Client::new();
@@ -185,7 +228,18 @@ impl AsrEngine {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if Instant::now() > deadline {
-                return Err(AsrError::NotReady);
+                let tail = stderr_tail
+                    .lock()
+                    .map(|t| t.iter().cloned().collect::<Vec<_>>().join("\n"))
+                    .unwrap_or_default();
+                let detail = if tail.is_empty() {
+                    " It produced no output at all — check that the binary and model \
+                     path in config.toml exist."
+                        .to_string()
+                } else {
+                    format!(" Its last output was:\n{tail}")
+                };
+                return Err(AsrError::NotReady(detail));
             }
             if let Ok(resp) = client.get(format!("{base_url}/health")).send().await {
                 if let Ok(body) = resp.text().await {
@@ -229,14 +283,23 @@ impl AsrEngine {
         samples: Vec<f32>,
         vocabulary_hints: &str,
     ) -> Result<Transcription, AsrError> {
-        let raw = self.transcribe_raw(samples).await?;
+        // Greedy: this convenience wrapper is used by the dev console binary
+        // and the integration test, neither of which has an `AppConfig` to
+        // read `asr_temperature` from. The runtime paths all go through
+        // `TranscriptionEngine::transcribe`, which does.
+        let raw = self.transcribe_raw(samples, 0.0).await?;
         Ok(finish_transcription(raw, vocabulary_hints))
     }
 
     /// Transcribes without any filtering — the shared post-processing lives
     /// in [`finish_transcription`] so the local and cloud backends can't
     /// drift apart in how they treat noise tags, languages, or vocabulary.
-    pub async fn transcribe_raw(&self, samples: Vec<f32>) -> Result<RawTranscript, AsrError> {
+    pub async fn transcribe_raw(
+        &self,
+        samples: Vec<f32>,
+        temperature: f32,
+    ) -> Result<RawTranscript, AsrError> {
+        let audio_ctx = audio_ctx_for(samples.len());
         let wav_bytes = encode_wav(&samples)?;
 
         let part = reqwest::multipart::Part::bytes(wav_bytes)
@@ -248,7 +311,29 @@ impl AsrEngine {
             .text("response_format", "verbose_json")
             // We only need the `language` field, not the full per-language
             // probability breakdown — skip computing it.
-            .text("no_language_probabilities", "true");
+            .text("no_language_probabilities", "true")
+            // Shrink the encoder window to roughly the audio we actually
+            // sent — see `audio_ctx_for`.
+            .text("audio_ctx", audio_ctx.to_string())
+            // Cap whisper's temperature-fallback ladder at a single pass.
+            // Left at its default (0.2) it retries at 0.0/0.2/…/1.0 whenever
+            // the entropy or logprob threshold trips — up to six full decodes,
+            // which is an unbounded latency spike mid-conversation. A bad
+            // transcript is caught downstream by `filter_transcript` and the
+            // `ALLOWED_LANGUAGES` gate; a six-second pause is not recoverable.
+            .text("temperature_inc", "0")
+            // `/config`'s "Guessing" slider. 0.0 (greedy) is the default and
+            // almost always right; raising it is the lever for a model that
+            // locks into a repetition loop on hard audio, which is a real
+            // failure mode of the larger models here — measured, large-v3-turbo
+            // emits the same sentence three times on a 3s clip when its encoder
+            // window is truncated. Note this is the *initial* temperature; the
+            // fallback ladder above stays off.
+            .text("temperature", temperature.clamp(0.0, 1.0).to_string())
+            // `response_format=verbose_json` silently switches token
+            // timestamps on, which costs a signal-energy pass plus per-token
+            // alignment work. Nothing here reads per-word timings.
+            .text("token_timestamps", "false");
 
         let resp = self
             .client
@@ -268,6 +353,56 @@ impl AsrEngine {
             language: body.language.map(|l| l.to_lowercase()),
         })
     }
+}
+
+/// Sample rate everything in this crate assumes (whisper's native input).
+const SAMPLE_RATE_HZ: usize = 16_000;
+
+/// Whisper's full encoder context — a 30-second window at 50 frames/second.
+const WHISPER_FULL_AUDIO_CTX: usize = 1500;
+
+/// Encoder frames per second of audio.
+const AUDIO_CTX_PER_SEC: usize = WHISPER_FULL_AUDIO_CTX / 30;
+
+/// Floor for the shrunken encoder window.
+///
+/// Deliberately well above what a 2-3 second utterance strictly needs. The
+/// encoder's convolutional front-end and the decoder's cross-attention both
+/// degrade if this is cut too close, and the failure mode is quietly worse
+/// transcription rather than an error — so this trades some of the available
+/// speedup for a margin that has not been empirically swept on this board yet.
+const MIN_AUDIO_CTX: usize = 512;
+
+/// How much encoder context to ask whisper for, given the clip length.
+///
+/// Whisper always pads its input to a 30-second window and runs the encoder
+/// over the whole thing, so a 3-second utterance pays for 27 seconds of
+/// nothing — and encoder self-attention is roughly O(n²) in this dimension.
+/// `audio_ctx` truncates that window, and whisper-server accepts it
+/// per-request, so it can track the actual clip instead of being fixed at
+/// startup.
+///
+/// Sized at twice the audio's own requirement, floored at [`MIN_AUDIO_CTX`],
+/// and never above whisper's real maximum. Set `ROBOT_ASR_AUDIO_CTX` to pin a
+/// specific value while sweeping for the accuracy cliff, or to `0` to disable
+/// the optimization entirely and restore the full window.
+fn audio_ctx_for(sample_count: usize) -> usize {
+    if let Some(override_ctx) = std::env::var("ROBOT_ASR_AUDIO_CTX")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        return if override_ctx == 0 {
+            WHISPER_FULL_AUDIO_CTX
+        } else {
+            override_ctx.min(WHISPER_FULL_AUDIO_CTX)
+        };
+    }
+
+    let secs = sample_count.div_ceil(SAMPLE_RATE_HZ);
+    let needed = secs * AUDIO_CTX_PER_SEC;
+    needed
+        .saturating_mul(2)
+        .clamp(MIN_AUDIO_CTX, WHISPER_FULL_AUDIO_CTX)
 }
 
 /// Maps the ISO-639-1 codes cloud providers tend to return onto the full
@@ -345,9 +480,10 @@ impl TranscriptionEngine {
         backend: &Backend,
         samples: Vec<f32>,
         vocabulary_hints: &str,
+        temperature: f32,
     ) -> Result<Transcription, AsrError> {
         let raw = match backend {
-            Backend::Local => self.local.transcribe_raw(samples).await?,
+            Backend::Local => self.local.transcribe_raw(samples, temperature).await?,
             Backend::OpenRouter { api_key, model } => {
                 let wav = encode_wav(&samples)?;
                 match self.cloud.transcribe(api_key, model, wav).await {
@@ -358,7 +494,7 @@ impl TranscriptionEngine {
                             "cloud transcription failed; retrying this utterance on the local \
                              model so the turn isn't lost"
                         );
-                        self.local.transcribe_raw(samples).await?
+                        self.local.transcribe_raw(samples, temperature).await?
                     }
                 }
             }
@@ -452,6 +588,42 @@ mod backend_tests {
     fn missing_language_is_allowed() {
         let t = finish_transcription(raw("hello there", None), "");
         assert_eq!(t.filtered.as_deref(), Some("hello there"));
+    }
+
+    /// A typical robot utterance must ask for far less than the full 30s
+    /// window — that reduction is the whole point of the parameter.
+    #[test]
+    fn audio_ctx_shrinks_for_short_utterances() {
+        let three_seconds = 3 * SAMPLE_RATE_HZ;
+        let ctx = audio_ctx_for(three_seconds);
+        assert!(
+            ctx < WHISPER_FULL_AUDIO_CTX,
+            "a 3s clip should not request the full 30s encoder window, got {ctx}"
+        );
+        assert!(ctx >= MIN_AUDIO_CTX, "must not drop below the safety floor");
+    }
+
+    /// Long audio must still get the full window rather than being silently
+    /// truncated — that would drop the end of the utterance.
+    #[test]
+    fn audio_ctx_saturates_at_the_full_window_for_long_audio() {
+        assert_eq!(
+            audio_ctx_for(30 * SAMPLE_RATE_HZ),
+            WHISPER_FULL_AUDIO_CTX,
+            "a full-length clip needs the whole encoder window"
+        );
+        assert_eq!(
+            audio_ctx_for(120 * SAMPLE_RATE_HZ),
+            WHISPER_FULL_AUDIO_CTX,
+            "over-long audio must clamp, never exceed whisper's maximum"
+        );
+    }
+
+    /// Very short clips (a one-word answer) must not fall below the floor.
+    #[test]
+    fn audio_ctx_respects_the_floor_for_tiny_clips() {
+        assert_eq!(audio_ctx_for(0), MIN_AUDIO_CTX);
+        assert_eq!(audio_ctx_for(SAMPLE_RATE_HZ / 4), MIN_AUDIO_CTX);
     }
 
     #[test]

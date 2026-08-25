@@ -1,0 +1,11 @@
+-- Halve the default LLM context window, 4096 -> 2048.
+--
+-- On this board the KV cache is carved from the same 7.4GB pool the GPU uses,
+-- and a 4096-token window was costing ~120MB that TTS needed in order to load
+-- on the GPU at all — the difference between ~0.20s and ~2.5s per spoken
+-- sentence. 2048 tokens is still roughly 1500 words of history plus retrieved
+-- document text, which is ample for an assistant that answers in 1-3 sentences.
+--
+-- Guarded on the old default so a hand-tuned value set via /config survives,
+-- same pattern as 0014_mic_gain_default_reset.sql.
+UPDATE app_config SET value = '2048' WHERE key = 'llm_n_ctx' AND value = '4096';

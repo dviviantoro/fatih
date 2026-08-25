@@ -187,10 +187,10 @@ Approximate resident footprint per component, at steady state:
 
 | Component | Footprint | Loaded |
 |---|---|---|
-| LLM (`llama-cpp-2`, `n_gpu_layers=999`, `n_ctx=4096`) | ~2.5GB | eagerly, at startup |
+| LLM (`llama-cpp-2`, `n_gpu_layers=999`, `n_ctx=2048`) | ~2.5GB | eagerly, at startup, **after TTS** |
 | ASR (`whisper-server` subprocess, `small.bin`) | ~1GB | eagerly, at startup |
-| TTS (Supertonic, 4 ONNX sessions) | ~0.5GB | eagerly, at startup |
-| Wake word (3 small ONNX sessions) | negligible | eagerly, when the hands-free loop starts |
+| TTS (Supertonic, 4 ONNX sessions) | ~0.5GB | eagerly, **first of all** — see below |
+| Wake word (3 small ONNX sessions, **CPU**) | negligible (~1% of one core) | eagerly, when the hands-free loop starts |
 | RAG embeddings (`rag::SharedEmbeddingEngine`) | ~0.5-0.7GB | **lazily**, on first knowledge-base query or document upload |
 
 The RAG embedding model is deliberately *not* loaded at startup — see
@@ -203,7 +203,9 @@ stays resident for the rest of the process's life.
 port-already-in-use check right above it in the code) if available
 RAM+swap is already below ~3GB — see `check_available_memory` — rather
 than proceeding into model loading and risking a silent OOM-kill partway
-through. This is a floor, not a guarantee: memory pressure can still rise
+through. That function *additionally* warns (without exiting) when real
+RAM alone is under ~3.2GB, because swap cannot back the GPU-resident
+models. Both are floors, not guarantees: memory pressure can still rise
 after startup succeeds.
 
 Two things that make the difference between "runs fine" and "OOM-killed"
@@ -215,14 +217,41 @@ on this specific board:
    memory-hungry on its own, and doing that concurrently with an already-
    loaded ~4GB `robot-server` process reliably exceeds 7.4GB. Stop the
    server first: `pkill -x robot-server`.
-2. **Keep swap headroom generous.** The stock Jetson image ships a 2GB
-   swapfile, which is not enough margin for this workload — a real OOM
-   kill was reproduced with it. A second, larger swapfile
-   (`/swapfile2`, 12GB, registered in `/etc/fstab` alongside the original
-   `/swapfile`) provides the extra margin; `swapon --show` should list
-   both. Swap is a safety net against a hard crash, not a performance
-   target — actual model working sets should fit in RAM, not swap, for
-   good latency.
+2. **Keep swap headroom generous — but never expect swap to buy speed.**
+   `/media/jetson/DATA/swapfile2` (8GB) is the swap device; the stock 2GB
+   swapfile alone was not enough margin and a real OOM kill was reproduced
+   with it. Swap is a safety net against a hard crash, not a performance
+   target.
+
+   In particular **swap cannot back GPU memory**: CUDA allocations are
+   pinned and non-pageable, so a stage that needs the GPU either gets real
+   RAM or silently falls back to the CPU. That is why
+   `check_available_memory` warns on a **RAM-only** floor separately from
+   its RAM+swap floor, and why the Jetson image's six `zram` devices were
+   disabled here (`systemctl disable nvzramconfig`): zram is *compressed
+   swap held in RAM*, and it was holding 517MB of physical RAM — enough on
+   its own to push TTS off the GPU.
+
+3. **The wake word runs on the CPU, and should stay there.** Its three
+   models total ~2.7MB, so the GPU buys nothing, but requesting the CUDA
+   provider makes ORT lazily create cuBLAS *and* cuDNN handles whose
+   reservations dwarf the models. Under a loaded LLM + TTS that failed with
+   `CUDNN failure 4000: CUDNN_STATUS_INTERNAL_ERROR` from `cudnnCreate` and
+   killed the entire hands-free loop — the robot stopped answering its wake
+   word at all. Measured cost on CPU: ~1% of one core. `wakeword_device` in
+   `/config` defaults to `cpu`, unlike every other stage.
+
+4. **Load order is load-bearing, and TTS goes first.** ORT's allocator is
+   all-or-nothing: if TTS loads after llama.cpp has taken ~2.5GB it cannot
+   get even a 4MB block and falls back to the CPU, which costs ~12x per
+   sentence (~2.5s vs ~0.20s). llama.cpp degrades far more gracefully — it
+   can leave layers on the CPU — so the rigid allocator is served first.
+   Both stages now fall back rather than exiting, and `/api/health` reports
+   `tts_device` / `tts_degraded` so a silent downgrade is visible.
+
+5. **The desktop is off.** `systemctl set-default multi-user.target` and
+   `gdm` stopped, worth ~290MB. Re-enable with `systemctl start gdm` if you
+   need a local GUI; it will not return on its own.
 
 ## Testing expectations
 

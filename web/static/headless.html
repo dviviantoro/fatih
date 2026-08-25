@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robot — Headless</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  .hero { text-align: center; padding: 1.25rem 0 0.5rem; }
+  #state {
+    display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.95rem; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.05em; padding: 0.45rem 1.1rem; border-radius: 999px;
+    background: var(--surface-2); border: 1px solid var(--border); box-shadow: var(--shadow-sm);
+  }
+  #state .dot { width: 0.55rem; height: 0.55rem; border-radius: 999px; background: var(--text-faint); }
+  .device-line { color: var(--text-muted); font-size: 0.85rem; margin-top: 0.9rem; }
+  .device-line code { background: var(--surface-2); padding: 0.1rem 0.35rem; border-radius: 4px; }
+  #banner {
+    display: none; margin: 1.25rem 0; padding: 0.8rem 1rem; border-radius: var(--radius-sm);
+    font-size: 0.88rem; text-align: left;
+  }
+  #banner.error { background: var(--danger-soft); color: var(--danger-soft-text); }
+  #banner.ok { background: var(--accent-soft); color: var(--accent-soft-text); }
+  .subtext { color: var(--text-muted); font-size: 0.85rem; max-width: 34rem; margin: 0.75rem auto 0; }
+
+  /* ---------- two-panel layout ---------- */
+  .panels { display: grid; grid-template-columns: 1.3fr 1fr; gap: 1rem; margin-top: 1.5rem; align-items: start; }
+  @media (max-width: 46rem) { .panels { grid-template-columns: 1fr; } }
+  .panel { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+  .panel-head {
+    display: flex; align-items: center; justify-content: space-between; padding: 0.9rem 1.1rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .panel-head h2 { margin: 0; }
+  .panel-head button { font-size: 0.78rem; padding: 0.3rem 0.65rem; }
+  .panel-body { padding: 0.9rem 1.1rem; max-height: 32rem; overflow-y: auto; }
+
+  #conversation { display: flex; flex-direction: column; gap: 0.6rem; }
+  #conversation:empty::before {
+    content: "Nothing yet — say the wake word near the microphone to start.";
+    color: var(--text-faint); font-size: 0.85rem;
+  }
+  .turn { padding: 0.6rem 0.9rem; border-radius: var(--radius-sm); font-size: 0.9rem; line-height: 1.45; }
+  .turn.you { background: var(--surface-2); border: 1px solid var(--border); }
+  .turn.assistant { background: var(--accent-soft); }
+  .turn .who {
+    font-weight: 700; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em;
+    opacity: 0.7; display: block; margin-bottom: 0.2rem;
+  }
+
+  #activity { display: flex; flex-direction: column; gap: 0.4rem; font-size: 0.82rem; }
+  #activity:empty::before {
+    content: "No activity yet.";
+    color: var(--text-faint); font-size: 0.85rem;
+  }
+  .event { display: flex; align-items: flex-start; gap: 0.5rem; line-height: 1.4; }
+  .event time { color: var(--text-faint); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .event .edot {
+    width: 0.5rem; height: 0.5rem; border-radius: 999px; margin-top: 0.4rem; flex-shrink: 0;
+    background: var(--text-faint);
+  }
+  .event .etext { color: var(--text-muted); }
+  .event.heard .etext { color: var(--text); font-weight: 600; }
+
+  .toolbar { display: flex; justify-content: flex-end; margin-top: 1.25rem; }
+  .toolbar button { font-size: 0.82rem; }
+</style>
+</head>
+<body>
+<nav class="topnav">
+  <a class="brand" href="/">Home</a>
+  <div class="links">
+    <a href="/chat">Chat</a>
+    <a href="/headless" class="current">Headless</a>
+    <a href="/knowledge">Knowledge</a>
+    <a href="/monitor">Monitor</a>
+    <a href="/config">Config</a>
+  </div>
+</nav>
+<div class="page wide center">
+  <div class="hero">
+    <div id="state"><span class="dot"></span><span id="state-text">idle</span></div>
+    <p class="device-line">
+      Listening on the robot's own microphone: <code id="device-name">…</code>
+    </p>
+    <p class="subtext">
+      Always on — no button, no browser mic permission. Just speak out loud
+      near the robot and it answers through its own speaker. This page
+      watches that physical loop live: the conversation on the left, and
+      exactly what the pipeline is doing on the right.
+    </p>
+  </div>
+  <div id="banner"></div>
+
+  <div class="panels">
+    <div class="panel card">
+      <div class="panel-head">
+        <h2>Conversation</h2>
+        <button id="clear-chat-btn" class="btn-secondary">Clear</button>
+      </div>
+      <div class="panel-body"><div id="conversation"></div></div>
+    </div>
+    <div class="panel card">
+      <div class="panel-head">
+        <h2>Activity</h2>
+        <button id="clear-activity-btn" class="btn-secondary">Clear</button>
+      </div>
+      <div class="panel-body"><div id="activity"></div></div>
+    </div>
+  </div>
+</div>
+<script src="/headless.js"></script>
+</body>
+</html>

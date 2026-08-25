@@ -36,7 +36,14 @@ fn prefer_cuda(builder: SessionBuilder) -> SessionBuilder {
         return builder;
     }
     builder
-        .with_execution_providers([ort::ep::CUDA::default().build()])
+        .with_execution_providers([ort::ep::CUDA::default()
+            // These three models are tiny, but ORT's CUDA arena grows
+            // greedily and never gives memory back — on this shared 7.4GB
+            // CPU/GPU pool that starves llama.cpp. See `tts`'s
+            // `CUDA_ARENA_LIMIT_BYTES` for the crash this prevents.
+            .with_memory_limit(128 * 1024 * 1024)
+            .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
+            .build()])
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e.message(), "CUDA execution provider unavailable, using CPU");
             e.recover()
@@ -78,25 +85,54 @@ pub struct WakewordEngine {
     raw_data_remainder: Vec<f32>,
     feature_buffer: Array2<f32>,
     last_score: f32,
+    /// The noise-primed feature buffer [`Self::reset`] starts every session
+    /// from, computed on first use and reused thereafter — see `reset`.
+    primed_feature_buffer: Option<Array2<f32>>,
 }
 
 impl WakewordEngine {
+    /// Loads on the CPU, which is the right default — see [`Self::load_on`].
     pub fn load(
         melspec_path: &Path,
         embedding_path: &Path,
         classifier_path: &Path,
     ) -> Result<Self, WakewordError> {
-        let melspec_session = prefer_cuda(
+        Self::load_on(melspec_path, embedding_path, classifier_path, false)
+    }
+
+    /// Loads on an explicit device.
+    ///
+    /// **`use_gpu = false` is the sane choice and the default.** These three
+    /// models total ~2.7MB, but asking for the CUDA execution provider makes
+    /// ORT lazily create cuBLAS *and* cuDNN handles on first inference, and
+    /// those handles reserve far more memory than the models themselves. On
+    /// this board's shared 7.4GB pool — with llama.cpp and Supertonic already
+    /// resident — that allocation was observed failing outright with
+    /// `CUDNN failure 4000: CUDNN_STATUS_INTERNAL_ERROR` from `cudnnCreate`,
+    /// which killed the entire hands-free loop: the robot stopped responding
+    /// to its wake word at all.
+    ///
+    /// Models this small have nothing to gain from the GPU anyway — per-frame
+    /// kernel-launch overhead dominates the arithmetic — so the GPU path costs
+    /// a large fixed reservation, buys no speed, and adds a failure mode.
+    pub fn load_on(
+        melspec_path: &Path,
+        embedding_path: &Path,
+        classifier_path: &Path,
+        use_gpu: bool,
+    ) -> Result<Self, WakewordError> {
+        let maybe_cuda = |b: SessionBuilder| if use_gpu { prefer_cuda(b) } else { b };
+        let melspec_session = maybe_cuda(
             Session::builder().map_err(|e| WakewordError::ModelLoad(e.to_string()))?,
         )
         .commit_from_file(melspec_path)
         .map_err(|e| WakewordError::ModelLoad(e.to_string()))?;
-        let embedding_session = prefer_cuda(
+        let embedding_session = maybe_cuda(
             Session::builder().map_err(|e| WakewordError::ModelLoad(e.to_string()))?,
         )
         .commit_from_file(embedding_path)
         .map_err(|e| WakewordError::ModelLoad(e.to_string()))?;
-        let classifier_session = prefer_cuda(
+        let classifier_session = maybe_cuda(
             Session::builder().map_err(|e| WakewordError::ModelLoad(e.to_string()))?,
         )
         .commit_from_file(classifier_path)
@@ -125,6 +161,7 @@ impl WakewordEngine {
             raw_data_remainder: Vec::new(),
             feature_buffer: Array2::<f32>::zeros((0, EMBED_DIM)),
             last_score: 0.0,
+            primed_feature_buffer: None,
         };
         engine.reset()?;
         Ok(engine)
@@ -160,11 +197,26 @@ impl WakewordEngine {
         // real embeddings have been produced (~classifier_window * 80ms of
         // real audio), so their exact values don't matter — only that the
         // buffer is non-empty from the very first real chunk onward.
+        // Computed once per engine, then reused. Priming means running ~4s of
+        // synthetic noise (64k samples) through the melspectrogram model and
+        // a 41-window embedding batch — and `reset` is called on the hot path,
+        // twice per turn: once by `WakeInterrupt::new` immediately before the
+        // first LLM token (competing with prefill for the GPU) and once by
+        // the next `wait_for_wake`. Since, as noted above, these placeholder
+        // rows age out and their exact values are irrelevant, recomputing
+        // them is pure waste — an identical buffer serves every reset.
+        if let Some(primed) = self.primed_feature_buffer.clone() {
+            self.feature_buffer = primed;
+            return Ok(());
+        }
+
         let mut rng = rand::thread_rng();
         let noise: Vec<f32> = (0..CHUNK_SAMPLES * 50)
             .map(|_| rng.gen_range(-1000.0..1000.0))
             .collect();
-        self.feature_buffer = self.embed_clip(&noise)?;
+        let primed = self.embed_clip(&noise)?;
+        self.primed_feature_buffer = Some(primed.clone());
+        self.feature_buffer = primed;
         Ok(())
     }
 

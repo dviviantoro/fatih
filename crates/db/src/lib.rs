@@ -28,6 +28,23 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../migrations/0009_compute_device.sql")),
         M::up(include_str!("../migrations/0010_robot_mode.sql")),
         M::up(include_str!("../migrations/0011_mcu.sql")),
+        M::up(include_str!("../migrations/0012_vad_timing.sql")),
+        M::up(include_str!("../migrations/0013_mic_gain.sql")),
+        M::up(include_str!("../migrations/0014_mic_gain_default_reset.sql")),
+        M::up(include_str!("../migrations/0015_rag_device.sql")),
+        M::up(include_str!("../migrations/0016_engine_tuning.sql")),
+        M::up(include_str!("../migrations/0017_llm_n_ctx_2048.sql")),
+        M::up(include_str!("../migrations/0018_wakeword_device.sql")),
+        M::up(include_str!("../migrations/0019_strip_nul_from_chunks.sql")),
+        M::up(include_str!("../migrations/0020_groq.sql")),
+        M::up(include_str!("../migrations/0021_rag_chunking.sql")),
+        M::up(include_str!("../migrations/0022_backchannel.sql")),
+        M::up(include_str!(
+            "../migrations/0023_filler_variants_and_asr_temperature.sql"
+        )),
+        M::up(include_str!(
+            "../migrations/0024_filler_rewording_and_memory_budget.sql"
+        )),
     ])
 }
 
@@ -100,6 +117,28 @@ fn device_or_gpu(raw: Option<String>) -> String {
     }
 }
 
+/// Parses a stored numeric setting, falling back to `default` when it is
+/// missing or unparseable, then clamping into `[min, max]`.
+///
+/// Clamping rather than erroring because these are engine knobs read on the
+/// hot path: a `tts_steps` of 0 or an `llm_n_ctx` of 0 would break synthesis
+/// or model loading outright, and a config row is not worth taking the robot
+/// down over. The `/config` UI constrains the same ranges up front, so this
+/// only catches hand-edited or migrated-in values.
+fn clamped<T>(raw: Option<String>, default: T, min: T, max: T) -> T
+where
+    T: std::str::FromStr + PartialOrd,
+{
+    let v = raw.and_then(|v| v.trim().parse::<T>().ok()).unwrap_or(default);
+    if v < min {
+        min
+    } else if v > max {
+        max
+    } else {
+        v
+    }
+}
+
 fn set_config_value(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO app_config (key, value, updated_at)
@@ -114,10 +153,67 @@ impl Db {
     pub fn open(path: &str) -> Result<Self, DbError> {
         let mut conn = Connection::open(path)?;
         conn.pragma_update(None, "foreign_keys", true)?;
+        // Write-ahead logging with relaxed sync. Every message the robot
+        // stores sits on the conversational critical path — under the default
+        // rollback journal + FULL sync, each `create_message` is a blocking
+        // fsync between "prompt is ready" and "the LLM starts", on the same
+        // process-wide connection mutex everything else queues behind.
+        //
+        // NORMAL still fsyncs at checkpoints; the exposure is that a power
+        // cut can lose the most recent transactions. For a conversation log
+        // on a robot that is the right trade — losing the last utterance to a
+        // hard power loss costs nothing, and the database cannot corrupt.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         migrations().to_latest(&mut conn)?;
-        Ok(Self {
+        let db = Self {
             conn: Arc::new(Mutex::new(conn)),
-        })
+        };
+        db.strip_stored_nuls()?;
+        Ok(db)
+    }
+
+    /// Removes NUL bytes from already-stored document text.
+    ///
+    /// `pdf_extract` emits U+0000 for glyphs it cannot map, and llama.cpp's
+    /// chat template is a `CString` — so a chunk containing one broke both its
+    /// own metadata extraction (empty summary/topics) and every later chat
+    /// that retrieved it. `rag::text::sanitize_extracted` stops new ones at
+    /// ingestion; this repairs what was ingested before that.
+    ///
+    /// **Deliberately in Rust rather than a migration.** NUL cannot be written
+    /// as a SQLite string literal — `char(0)` is the empty string — so the SQL
+    /// version of this silently did nothing. Runs on every open, but only
+    /// writes when there is something to fix, so the steady-state cost is one
+    /// scan of a small table.
+    fn strip_stored_nuls(&self) -> Result<(), DbError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DbError::Internal("db mutex poisoned".to_string()))?;
+        let mut fixed = 0usize;
+        for (table, column) in [("document_chunks", "text"), ("documents", "summary")] {
+            let rows: Vec<(String, String)> = conn
+                .prepare(&format!("SELECT id, {column} FROM {table}"))?
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default()))
+                })?
+                .collect::<Result<_, _>>()?;
+            for (id, value) in rows {
+                if !value.contains('\0') {
+                    continue;
+                }
+                conn.execute(
+                    &format!("UPDATE {table} SET {column} = ?1 WHERE id = ?2"),
+                    rusqlite::params![value.replace('\0', ""), id],
+                )?;
+                fixed += 1;
+            }
+        }
+        if fixed > 0 {
+            tracing::info!(rows = fixed, "stripped NUL bytes from stored document text");
+        }
+        Ok(())
     }
 
     pub async fn get_config(&self) -> Result<AppConfig, DbError> {
@@ -135,6 +231,7 @@ impl Db {
             // `*_set`/`*_hint` fields can be computed from it without
             // borrowing a partially-built value.
             let openrouter_api_key = map.remove("openrouter_api_key").unwrap_or_default();
+            let groq_api_key = map.remove("groq_api_key").unwrap_or_default();
             Ok(AppConfig {
                 system_prompt: map.remove("system_prompt").unwrap_or_default(),
                 tts_voice: map.remove("tts_voice").unwrap_or_default(),
@@ -150,12 +247,18 @@ impl Db {
                     .remove("rag_document_similarity_threshold")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0.3),
+                rag_chunk_words: clamped(map.remove("rag_chunk_words"), 160, 40, 1000),
+                rag_chunk_overlap_words: clamped(map.remove("rag_chunk_overlap_words"), 32, 0, 200),
                 rag_chunk_top_k: map
                     .remove("rag_chunk_top_k")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(4),
                 speaker_volume: map
                     .remove("speaker_volume")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1.0),
+                mic_gain: map
+                    .remove("mic_gain")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(1.0),
                 llm_model_path: map.remove("llm_model_path").unwrap_or_default(),
@@ -201,10 +304,43 @@ impl Db {
                 llm_device: device_or_gpu(map.remove("llm_device")),
                 stt_device: device_or_gpu(map.remove("stt_device")),
                 tts_device: device_or_gpu(map.remove("tts_device")),
+                rag_device: device_or_gpu(map.remove("rag_device")),
+                // Defaults to CPU, unlike every other stage — see the field docs.
+                wakeword_device: match map.remove("wakeword_device").as_deref().map(str::trim) {
+                    Some("gpu") => "gpu".to_string(),
+                    _ => "cpu".to_string(),
+                },
+                llm_temperature: clamped(map.remove("llm_temperature"), 0.7, 0.0, 2.0),
+                llm_top_p: clamped(map.remove("llm_top_p"), 0.9, 0.0, 1.0),
+                // Capped at 1.0, not 2.0 like the LLM: whisper's own fallback
+                // ladder never climbs above 1.0, so anything higher is outside
+                // the range the decoder was designed for.
+                asr_temperature: clamped(map.remove("asr_temperature"), 0.0, 0.0, 1.0),
+                // 0 disables idle eviction (keep-forever, the pre-0024
+                // behaviour); the upper bound is an hour, past which "unloads
+                // when idle" stops being meaningfully different from never.
+                rag_idle_unload_seconds: clamped(
+                    map.remove("rag_idle_unload_seconds"), 180.0, 0.0, 3600.0,
+                ) as i64,
+                // Floor of 50%: below that the tab would call almost every
+                // real configuration over budget and stop being usable.
+                memory_budget_percent: clamped(
+                    map.remove("memory_budget_percent"), 85.0, 50.0, 100.0,
+                ) as i64,
+                llm_max_tokens: clamped(map.remove("llm_max_tokens"), 512, 16, 4096),
+                llm_voice_max_tokens: clamped(map.remove("llm_voice_max_tokens"), 120, 16, 2048),
+                llm_n_ctx: clamped(map.remove("llm_n_ctx"), 2048, 512, 32768),
+                tts_steps: clamped(map.remove("tts_steps"), 8, 1, 32),
+                tts_first_chunk_steps: clamped(map.remove("tts_first_chunk_steps"), 4, 1, 32),
+                tts_speed: clamped(map.remove("tts_speed"), 1.15, 0.5, 2.0),
                 openrouter_tts_voice: map
                     .remove("openrouter_tts_voice")
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| "alloy".to_string()),
+                groq_model: map.remove("groq_model").unwrap_or_default(),
+                groq_api_key_set: !groq_api_key.trim().is_empty(),
+                groq_api_key_hint: key_hint(&groq_api_key),
+                groq_api_key,
                 openrouter_api_key_set: !openrouter_api_key.trim().is_empty(),
                 openrouter_api_key_hint: key_hint(&openrouter_api_key),
                 openrouter_api_key,
@@ -224,6 +360,27 @@ impl Db {
                     .remove("vad_mode")
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| "quality".to_string()),
+                vad_trailing_silence_ms: map
+                    .remove("vad_trailing_silence_ms")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(350),
+                vad_min_speech_ms: map
+                    .remove("vad_min_speech_ms")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(200),
+                backchannel_enabled: map
+                    .remove("backchannel_enabled")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(true),
+                backchannel_phrase: map
+                    .remove("backchannel_phrase")
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "Sebentar ya".to_string()),
+                // Left empty rather than defaulted to the stock list: an empty
+                // list is what makes `backchannel_variants` fall back to the
+                // singular phrase above, which is how a pre-0023 customized
+                // phrase survives. Migration 0023 seeds the real default.
+                backchannel_phrases: map.remove("backchannel_phrases").unwrap_or_default(),
                 ack_phrase: map
                     .remove("ack_phrase")
                     .filter(|v| !v.trim().is_empty())
@@ -260,11 +417,20 @@ impl Db {
             if let Some(v) = update.rag_document_similarity_threshold {
                 set_config_value(&tx, "rag_document_similarity_threshold", &v.to_string())?;
             }
+            if let Some(v) = update.rag_chunk_words {
+                set_config_value(&tx, "rag_chunk_words", &v.to_string())?;
+            }
+            if let Some(v) = update.rag_chunk_overlap_words {
+                set_config_value(&tx, "rag_chunk_overlap_words", &v.to_string())?;
+            }
             if let Some(v) = update.rag_chunk_top_k {
                 set_config_value(&tx, "rag_chunk_top_k", &v.to_string())?;
             }
             if let Some(v) = update.speaker_volume {
                 set_config_value(&tx, "speaker_volume", &v.to_string())?;
+            }
+            if let Some(v) = update.mic_gain {
+                set_config_value(&tx, "mic_gain", &v.to_string())?;
             }
             if let Some(v) = &update.llm_model_path {
                 set_config_value(&tx, "llm_model_path", v)?;
@@ -314,6 +480,36 @@ impl Db {
             if let Some(v) = &update.tts_device {
                 set_config_value(&tx, "tts_device", v)?;
             }
+            if let Some(v) = &update.rag_device {
+                set_config_value(&tx, "rag_device", v)?;
+            }
+            if let Some(v) = &update.wakeword_device {
+                set_config_value(&tx, "wakeword_device", v)?;
+            }
+            if let Some(v) = update.llm_temperature {
+                set_config_value(&tx, "llm_temperature", &v.to_string())?;
+            }
+            if let Some(v) = update.llm_top_p {
+                set_config_value(&tx, "llm_top_p", &v.to_string())?;
+            }
+            if let Some(v) = update.llm_max_tokens {
+                set_config_value(&tx, "llm_max_tokens", &v.to_string())?;
+            }
+            if let Some(v) = update.llm_voice_max_tokens {
+                set_config_value(&tx, "llm_voice_max_tokens", &v.to_string())?;
+            }
+            if let Some(v) = update.llm_n_ctx {
+                set_config_value(&tx, "llm_n_ctx", &v.to_string())?;
+            }
+            if let Some(v) = update.tts_steps {
+                set_config_value(&tx, "tts_steps", &v.to_string())?;
+            }
+            if let Some(v) = update.tts_first_chunk_steps {
+                set_config_value(&tx, "tts_first_chunk_steps", &v.to_string())?;
+            }
+            if let Some(v) = update.tts_speed {
+                set_config_value(&tx, "tts_speed", &v.to_string())?;
+            }
             if let Some(v) = &update.tts_backend {
                 set_config_value(&tx, "tts_backend", v)?;
             }
@@ -333,6 +529,17 @@ impl Db {
             if update.clear_openrouter_api_key.unwrap_or(false) {
                 set_config_value(&tx, "openrouter_api_key", "")?;
             }
+            if let Some(v) = &update.groq_model {
+                set_config_value(&tx, "groq_model", v)?;
+            }
+            if let Some(v) = &update.groq_api_key {
+                if !v.trim().is_empty() {
+                    set_config_value(&tx, "groq_api_key", v.trim())?;
+                }
+            }
+            if update.clear_groq_api_key.unwrap_or(false) {
+                set_config_value(&tx, "groq_api_key", "")?;
+            }
             if let Some(v) = update.conversation_memory_turns {
                 set_config_value(&tx, "conversation_memory_turns", &v.to_string())?;
             }
@@ -344,6 +551,30 @@ impl Db {
             }
             if let Some(v) = &update.vad_mode {
                 set_config_value(&tx, "vad_mode", v)?;
+            }
+            if let Some(v) = update.vad_trailing_silence_ms {
+                set_config_value(&tx, "vad_trailing_silence_ms", &v.to_string())?;
+            }
+            if let Some(v) = update.vad_min_speech_ms {
+                set_config_value(&tx, "vad_min_speech_ms", &v.to_string())?;
+            }
+            if let Some(v) = update.backchannel_enabled {
+                set_config_value(&tx, "backchannel_enabled", if v { "1" } else { "0" })?;
+            }
+            if let Some(v) = &update.backchannel_phrases {
+                set_config_value(&tx, "backchannel_phrases", v)?;
+            }
+            if let Some(v) = update.asr_temperature {
+                set_config_value(&tx, "asr_temperature", &v.to_string())?;
+            }
+            if let Some(v) = update.rag_idle_unload_seconds {
+                set_config_value(&tx, "rag_idle_unload_seconds", &v.to_string())?;
+            }
+            if let Some(v) = update.memory_budget_percent {
+                set_config_value(&tx, "memory_budget_percent", &v.to_string())?;
+            }
+            if let Some(v) = &update.backchannel_phrase {
+                set_config_value(&tx, "backchannel_phrase", v)?;
             }
             if let Some(v) = &update.ack_phrase {
                 set_config_value(&tx, "ack_phrase", v)?;
@@ -452,6 +683,30 @@ impl Db {
         .await
     }
 
+    /// Removes a document's chunks so it can be re-ingested with different
+    /// chunking, keeping the `documents` row (and its id) intact.
+    ///
+    /// Cascades to `message_sources` (`chunk_id` is `ON DELETE CASCADE`), so
+    /// stored citation rows for past answers go too. That costs nothing
+    /// today — **`message_sources` is write-only**: nothing in the codebase
+    /// ever SELECTs from it, and the "sources" the UI shows come from the live
+    /// `rag_context` of that turn, not from this table. Worth knowing before
+    /// anyone builds a citation-history feature on top of it.
+    ///
+    /// Returns how many chunks were removed so the caller can report it
+    /// rather than doing this silently.
+    pub async fn delete_document_chunks(&self, document_id: &str) -> Result<usize, DbError> {
+        let id = document_id.to_string();
+        with_conn(self.conn.clone(), move |conn| {
+            let affected = conn.execute(
+                "DELETE FROM document_chunks WHERE document_id = ?1",
+                [&id],
+            )?;
+            Ok(affected)
+        })
+        .await
+    }
+
     pub async fn list_voices(&self) -> Result<Vec<Voice>, DbError> {
         with_conn(self.conn.clone(), |conn| {
             let mut stmt =
@@ -553,7 +808,12 @@ impl Db {
                      WHERE c.channel = ?1
                      GROUP BY c.id
                      HAVING MAX(m.created_at) >= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?2)
-                     ORDER BY MAX(m.created_at) DESC
+                     -- created_at only has millisecond resolution, so two
+                     -- conversations touched in the same millisecond tie and
+                     -- SQLite is free to return either. rowid breaks the tie
+                     -- toward the one inserted later, which is what \"most
+                     -- recent\" means here.
+                     ORDER BY MAX(m.created_at) DESC, c.rowid DESC
                      LIMIT 1",
                     rusqlite::params![channel, cutoff],
                     |row| row.get::<_, String>(0),
@@ -885,6 +1145,33 @@ impl Db {
     /// Builds the `GET /api/documents/{id}/extracted` view: document-level
     /// fields plus every chunk's entities aggregated into the fixed NER
     /// taxonomy (unrecognized/non-matching labels are dropped rather than
+    /// On-disk location and MIME type of a document's *original* uploaded
+    /// file, for serving it back so the user can read the source rather than
+    /// only its extracted text. `None` if the document doesn't exist;
+    /// `storage_path` is `None` for rows written before it was recorded.
+    pub async fn get_document_file(
+        &self,
+        id: &str,
+    ) -> Result<Option<(Option<String>, String, String)>, DbError> {
+        let doc_id = id.to_string();
+        with_conn(self.conn.clone(), move |conn| {
+            conn.query_row(
+                "SELECT storage_path, mime_type, source_filename FROM documents WHERE id = ?1",
+                [&doc_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+        .await
+    }
+
     /// bucketed elsewhere, since the target shape has no catch-all field).
     pub async fn get_extracted_metadata(
         &self,

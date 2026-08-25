@@ -44,12 +44,12 @@ pub struct ChatResponse {
 /// still gets an answer rather than an error.
 pub(crate) async fn build_chat_messages(
     state: &AppState,
+    config: &db::AppConfig,
     conversation_id: &str,
     user_message: &str,
     rag_context: &rag::RagContext,
     max_tokens: i32,
 ) -> Result<Vec<ChatMessage>, ApiError> {
-    let config = state.db.get_config().await?;
     let history = state.db.list_conversation_messages(conversation_id).await?;
 
     let system = ChatMessage {
@@ -109,9 +109,29 @@ pub(crate) async fn build_chat_messages(
             return Ok(candidate);
         }
 
-        if !history_messages.is_empty() {
+        // Retrieved chunks go before conversation history, not after.
+        //
+        // The original order dropped history first, so a single large RAG
+        // block (4 chunks x ~3500 chars, against a ~1500-token budget) would
+        // silently consume the entire conversation — the assistant forgot the
+        // thread mid-conversation and nothing said so. Retrieved text is
+        // re-fetched every turn from the same documents; history is the only
+        // thing that cannot be recovered once dropped, so it is worth more.
+        if rag_chunk_budget > 1 {
+            rag_chunk_budget -= 1;
+        } else if !history_messages.is_empty() {
+            if history_messages.len() == 1 {
+                tracing::warn!(
+                    budget,
+                    n_tokens,
+                    "prompt does not fit: dropping the last conversation history turn. \
+                     Lower rag_chunk_top_k or raise llm_n_ctx if this recurs."
+                );
+            }
             history_messages.remove(0);
         } else if rag_chunk_budget > 0 {
+            // Only now give up the final chunk — below this there is no
+            // retrieved evidence left and the answer stops being grounded.
             rag_chunk_budget -= 1;
         } else if user_content.chars().count() > 200 {
             // Last resort: the system prompt + bare user message alone don't
@@ -130,35 +150,33 @@ pub(crate) async fn build_chat_messages(
 /// The engine that should answer right now, per `/config`'s "LLM backend"
 /// setting. Resolved per turn rather than cached so switching between the
 /// local model and OpenRouter takes effect immediately, with no restart.
-pub(crate) async fn current_backend(state: &AppState) -> Result<llm::Backend, ApiError> {
-    let config = state.db.get_config().await?;
-    Ok(llm::Backend::from_config(
+pub(crate) fn current_backend(config: &db::AppConfig) -> llm::Backend {
+    llm::Backend::from_config(
         &config.llm_backend,
         &config.openrouter_api_key,
         &config.openrouter_model,
-    ))
+    )
 }
 
 /// Runs the RAG router + retrieval (architecture.md §6.2) for `query`,
 /// using the current `rag_document_similarity_threshold`/`rag_chunk_top_k`
 /// config. Shared by the REST and WebSocket chat/voice handlers.
-pub(crate) async fn route_and_retrieve(state: &AppState, query: &str) -> rag::RagContext {
-    let config = match state.db.get_config().await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to load config for rag routing; skipping RAG");
-            return rag::RagContext::default();
-        }
+pub(crate) async fn route_and_retrieve(
+    state: &AppState,
+    config: &db::AppConfig,
+    query: &str,
+) -> rag::RagContext {
+    // Embed BEFORE taking the index lock — see `rag::embed_query`.
+    let Some(query_embedding) = rag::embed_query(&state.embedder, query).await else {
+        return rag::RagContext::default();
     };
     let index = state.rag_index.read().await;
-    rag::build_context(
-        &state.embedder,
+    rag::build_context_from_embedding(
         &index,
         config.rag_document_similarity_threshold as f32,
         config.rag_chunk_top_k as usize,
-        query,
+        &query_embedding,
     )
-    .await
 }
 
 /// Persists `message_sources` rows for a message that used RAG context.
@@ -200,11 +218,17 @@ pub async fn send_message(
         None => state.db.create_conversation("text").await?,
     };
 
-    let rag_context = route_and_retrieve(&state, &req.message).await;
-    let gen_config = GenerationConfig::default();
+    let cfg = state.db.get_config().await?;
+    let rag_context = route_and_retrieve(&state, &cfg, &req.message).await;
+    let gen_config = GenerationConfig::tuned(
+        cfg.llm_max_tokens as i32,
+        cfg.llm_temperature as f32,
+        cfg.llm_top_p as f32,
+    );
 
     let chat_messages = build_chat_messages(
         &state,
+        &cfg,
         &conversation_id,
         &req.message,
         &rag_context,
@@ -223,7 +247,7 @@ pub async fn send_message(
         )
         .await?;
 
-    let backend = current_backend(&state).await?;
+    let backend = current_backend(&cfg);
     let mut rx = state
         .llm
         .generate_chat_stream(&backend, &chat_messages, gen_config)?;

@@ -16,4 +16,5 @@ vad = { workspace = true }
 wakeword = { workspace = true }
 rag = { workspace = true }
 mcu = { workspace = true }
+rand = "0.8"
 serde_json.workspace = true

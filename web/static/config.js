@@ -18,6 +18,16 @@
   const reloadModelsBtn = document.getElementById('reload-models-btn');
   const testBtn = document.getElementById('test-openrouter-btn');
   const testStatus = document.getElementById('openrouter-test-status');
+  const groqFields = document.getElementById('groq-fields');
+  const groqKeyInput = document.getElementById('groq_api_key');
+  const groqKeyStatus = document.getElementById('groq-key-status');
+  const clearGroqKeyBtn = document.getElementById('clear-groq-key-btn');
+  const groqModelInput = document.getElementById('groq_model');
+  const groqModelList = document.getElementById('groq-model-list');
+  const groqModelInfo = document.getElementById('groq-model-info');
+  const reloadGroqModelsBtn = document.getElementById('reload-groq-models-btn');
+  const testGroqBtn = document.getElementById('test-groq-btn');
+  const groqTestStatus = document.getElementById('groq-test-status');
   const sttBackendSelect = document.getElementById('stt_backend');
   const sttFields = document.getElementById('stt-openrouter-fields');
   const sttModelInput = document.getElementById('openrouter_stt_model');
@@ -41,10 +51,8 @@
   const activateBtn = document.getElementById('activate-btn');
   const wakewordStatusMsg = document.getElementById('wakeword-status-msg');
   const dirtyStatus = document.getElementById('dirty-status');
-  const llmLocalFields = document.getElementById('llm-local-fields');
-  const sttLocalFields = document.getElementById('stt-local-fields');
-  const ttsLocalFields = document.getElementById('tts-local-fields');
   const bargeInSelect = document.getElementById('barge_in_enabled');
+  const backchannelSelect = document.getElementById('backchannel_enabled');
   const mcuModeSelect = document.getElementById('mcu_mode');
   const mcuSerialFields = document.getElementById('mcu-serial-fields');
   const mcuEnabledFields = document.getElementById('mcu-enabled-fields');
@@ -66,46 +74,160 @@
     conversation_memory_turns: document.getElementById('conversation_memory_turns'),
     conversation_resume_minutes: document.getElementById('conversation_resume_minutes'),
     speaker_volume: document.getElementById('speaker_volume'),
+    mic_gain: document.getElementById('mic_gain'),
     extraction_prompt: document.getElementById('extraction_prompt'),
     vad_mode: document.getElementById('vad_mode'),
+    vad_trailing_silence_ms: document.getElementById('vad_trailing_silence_ms'),
+    vad_min_speech_ms: document.getElementById('vad_min_speech_ms'),
     ack_phrase: document.getElementById('ack_phrase'),
+    backchannel_phrase: document.getElementById('backchannel_phrase'),
+    backchannel_phrases: document.getElementById('backchannel_phrases'),
     vocabulary_hints: document.getElementById('vocabulary_hints'),
     wake_phrase: document.getElementById('wake_phrase'),
     robot_mode: document.getElementById('robot_mode'),
     llm_device: document.getElementById('llm_device'),
     stt_device: document.getElementById('stt_device'),
     tts_device: document.getElementById('tts_device'),
+    rag_device: document.getElementById('rag_device'),
+    wakeword_device: document.getElementById('wakeword_device'),
+    llm_temperature: document.getElementById('llm_temperature'),
+    asr_temperature: document.getElementById('asr_temperature'),
+    llm_top_p: document.getElementById('llm_top_p'),
+    llm_max_tokens: document.getElementById('llm_max_tokens'),
+    llm_voice_max_tokens: document.getElementById('llm_voice_max_tokens'),
+    llm_n_ctx: document.getElementById('llm_n_ctx'),
+    memory_budget_percent: document.getElementById('memory_budget_percent'),
+    rag_idle_unload_seconds: document.getElementById('rag_idle_unload_seconds'),
+    tts_steps: document.getElementById('tts_steps'),
+    tts_first_chunk_steps: document.getElementById('tts_first_chunk_steps'),
+    tts_speed: document.getElementById('tts_speed'),
   };
 
-  function bindRangeOutput(id) {
+  // `digits` because not every slider is a 0-1 ratio: the VAD timings are
+  // whole milliseconds and would otherwise read "350.00".
+  function bindRangeOutput(id, digits = 2) {
     const input = document.getElementById(id);
     const out = document.getElementById(`${id}_out`);
-    const update = () => { out.textContent = Number(input.value).toFixed(2); };
+    const update = () => { out.textContent = Number(input.value).toFixed(digits); };
     input.addEventListener('input', update);
     update();
   }
   bindRangeOutput('wake_threshold');
   bindRangeOutput('rag_document_similarity_threshold');
   bindRangeOutput('speaker_volume');
+  bindRangeOutput('mic_gain', 1);
+  bindRangeOutput('vad_trailing_silence_ms', 0);
+  bindRangeOutput('vad_min_speech_ms', 0);
+  bindRangeOutput('llm_temperature');
+  bindRangeOutput('asr_temperature');
+  bindRangeOutput('llm_top_p');
+  bindRangeOutput('tts_speed');
+  bindRangeOutput('tts_steps', 0);
+  bindRangeOutput('tts_first_chunk_steps', 0);
+
+  /// Last `/api/models` payload, kept so the Memory tab can recompute its
+  /// estimate from a dropdown change without re-fetching.
+  ///
+  /// Declared up here, far from the code that uses it, on purpose: `showTab`
+  /// runs during initial setup — before `loadModels` has ever been called —
+  /// and calls `renderMemory`, so a `let` sitting next to `loadModels` further
+  /// down put this in the temporal dead zone and threw on every page load.
+  let availableModels = { llm: [], embedding: [], asr: [], tts_bytes: 0 };
+
+  /// Per-stage runtime cost *on top of* the model file, in MB.
+  ///
+  /// Measured on this board, not guessed — each figure is
+  /// `process RSS - model file size` from a real load:
+  ///
+  ///   whisper base   691MB RSS - 148MB file = 543   (GPU)
+  ///   whisper small  914MB RSS - 488MB file = 426   (GPU)
+  ///   whisper medium 1283MB RSS - 539MB file = 744  (GPU)
+  ///   whisper turbo  1007MB RSS - 574MB file = 433  (GPU)
+  ///   whisper base   376MB RSS - 148MB file = 228   (CPU, no CUDA context)
+  ///
+  /// The GPU figures cluster around ~500MB, dominated by the CUDA context and
+  /// cuBLAS/cuDNN workspaces rather than by anything model-specific — which is
+  /// why one constant per device is honest here and a per-model table would be
+  /// false precision. TTS and RAG come from CLAUDE.md's footprint table
+  /// (~0.5GB and ~0.5-0.7GB resident against 398MB and 470MB of weights).
+  const OVERHEAD_MB = {
+    sttGpu: 500,
+    sttCpu: 230,
+    ttsGpu: 110,
+    ttsCpu: 90,
+    ragGpu: 120,
+    ragCpu: 90,
+    // llama.cpp's compute buffers and scratch, excluding the KV cache, which
+    // is computed exactly from the GGUF header instead.
+    llmFixed: 400,
+    // The server process itself: tokio, axum, SQLite, the wake-word ONNX
+    // sessions (~2.7MB of weights), and the Rust runtime.
+    base: 260,
+    // CUDA contexts, cuBLAS/cuDNN workspaces, and the ORT arenas that `tts`
+    // and `rag` reserve (512MB caps that are claimed up front, not on demand).
+    // Charged once, not per stage, because the driver context is shared.
+    //
+    // This is the term that makes the estimate match reality, and it was
+    // *calibrated*, not derived — summing only weights + KV + per-stage
+    // overhead under-predicted actual RSS by roughly 2GB on every
+    // configuration measured. Checked against three real observations
+    // (robot-server RSS + whisper-server RSS, from `/api/system`):
+    //
+    //   qwen2.5-1.5b + medium-q5_0, both GPU     est 4860 vs 4987   -2.5%
+    //   gemma2-2b + base on CPU                  est 5058 vs 5348   -5.4%
+    //   qwen2.5-1.5b + medium-q5_0, + RAG loaded est 5428 vs 5155   +5.3%
+    //
+    // So the whole estimate lands within about +/-6% on this hardware. That
+    // is why the tab says "within ~0.5GB of the limit means try it and watch
+    // the log" rather than pretending to a tighter tolerance.
+    cudaRuntime: 1700,
+  };
+
+  /// Total pool, learned from `/api/system` so it isn't hardcoded to this
+  /// board; 7.4GB until the first poll lands.
+  let memTotalMb = 7619;
+  /// Set by `renderMemory`; gates Save. Module-level because the submit
+  /// handler and the estimator are far apart in this file.
+  let overBudget = false;
+  const saveBtn = document.querySelector('.save-row button[type="submit"]');
+  let memLive = null;
+  /// Whether the retrieval model is resident, from `/api/health`. Needed to
+  /// compare the estimate against reality honestly: the estimate always
+  /// charges retrieval (the budget has to hold when it *is* loaded), so
+  /// comparing that total against a process that has since evicted it would
+  /// report a ~500MB overestimate that is really just the model being idle.
+  let ragLoadedNow = true;
+
 
   function formatSize(bytes) {
     if (!bytes) return '';
     return ` — ${(bytes / (1024 * 1024)).toFixed(0)} MB`;
   }
 
+  /// Populates a model dropdown with real files only.
+  ///
+  /// There used to be a synthetic "(default from config.toml)" entry whose
+  /// value was the empty string. It listed the same file twice — once unnamed,
+  /// once by name — so the dropdown could show a selection that told you
+  /// nothing about which model was actually loaded, and picking the named
+  /// entry looked like a change when it was a no-op. Now every option is a
+  /// real model and the `config.toml` one is merely *annotated*, so what the
+  /// dropdown says and what the robot loads are the same thing.
   function fillModelSelect(select, options, selectedPath) {
     select.innerHTML = '';
-    const def = document.createElement('option');
-    def.value = '';
-    def.textContent = '(default from config.toml)';
-    select.appendChild(def);
     for (const o of options) {
       const opt = document.createElement('option');
       opt.value = o.path;
-      opt.textContent = `${o.filename}${formatSize(o.size_bytes)}`;
+      opt.dataset.sizeBytes = String(o.size_bytes || 0);
+      opt.textContent =
+        `${o.filename}${formatSize(o.size_bytes)}${o.is_default ? ' — default from config.toml' : ''}`;
       select.appendChild(opt);
     }
-    select.value = selectedPath && options.some(o => o.path === selectedPath) ? selectedPath : '';
+    // An empty stored value means "whatever config.toml points at", which is
+    // now a real option rather than a blank one — resolve it to that entry so
+    // the dropdown never displays an empty selection.
+    const fallback = (options.find((o) => o.is_default) || options[0] || {}).path || '';
+    select.value = options.some((o) => o.path === selectedPath) ? selectedPath : fallback;
   }
 
   // ---- Page chrome: tabs, segmented backend switches, unsaved state ------
@@ -128,6 +250,12 @@
 
   form.addEventListener('input', markDirty);
   form.addEventListener('change', markDirty);
+  // The Memory estimate is a pure function of the form's current state, so
+  // recomputing on every edit is what makes it answer "would this fit?" while
+  // you are still deciding, rather than after a save and a restart. Cheap:
+  // no network, just arithmetic over a handful of rows.
+  form.addEventListener('input', () => renderMemory());
+  form.addEventListener('change', () => renderMemory());
   // Leaving with unsaved edits is almost always a mistake on a page this long.
   window.addEventListener('beforeunload', (e) => {
     if (!dirty) return;
@@ -181,8 +309,25 @@
     }
   });
 
+  // Detail lives behind a badge rather than in four paragraphs above the
+  // control you came to change. Delegated so badges added later just work.
+  for (const badge of document.querySelectorAll('.help-badge')) {
+    badge.addEventListener('click', () => {
+      const body = document.getElementById(badge.dataset.help);
+      if (!body) return;
+      const open = body.hidden;
+      body.hidden = !open;
+      badge.setAttribute('aria-expanded', String(open));
+    });
+  }
+
   const tabButtons = Array.from(document.querySelectorAll('#config-tabs button'));
   const panels = Array.from(document.querySelectorAll('.tabpanel'));
+
+  /// Polls `/api/system` only while the Memory tab is actually visible —
+  /// every other tab would be paying for a request per tick to update a table
+  /// nobody is looking at.
+  let memTimer = null;
 
   function showTab(name) {
     for (const b of tabButtons) b.setAttribute('aria-selected', String(b.dataset.tab === name));
@@ -190,46 +335,21 @@
     // Deep-linkable and survives a reload, so "check the speech settings"
     // doesn't mean hunting through tabs again.
     if (location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`);
+
+    if (memTimer) { clearInterval(memTimer); memTimer = null; }
+    if (name === 'memory') {
+      renderMemory();
+      refreshMemLive();
+      memTimer = setInterval(refreshMemLive, 4000);
+    }
   }
 
   for (const b of tabButtons) b.addEventListener('click', () => showTab(b.dataset.tab));
   showTab(panels.some((p) => p.dataset.panel === location.hash.slice(1))
     ? location.hash.slice(1)
-    : 'assistant');
+    : 'behavior');
 
-  /// Binds an offline/online segmented control to the hidden <select> that
-  /// remains the single source of truth for load/save, so the rest of the
-  /// page keeps reading `select.value` and knows nothing about the radios.
-  function bindSegment(name, select, onChange) {
-    const radios = Array.from(document.querySelectorAll(`input[name="${name}"]`));
-    for (const r of radios) {
-      r.addEventListener('change', () => {
-        if (!r.checked) return;
-        select.value = r.value;
-        onChange();
-        markDirty();
-      });
-    }
-    return () => {
-      // Reflect the select back onto the radios (used after loadConfig).
-      for (const r of radios) r.checked = r.value === select.value;
-    };
-  }
 
-  const syncLlmSegment = bindSegment('llm_backend_seg', backendSelect, () => {
-    updateBackendVisibility();
-    if (backendSelect.value === 'openrouter' && openrouterModels.length === 0) {
-      loadOpenRouterModels();
-    }
-  });
-  const syncSttSegment = bindSegment('stt_backend_seg', sttBackendSelect, () => {
-    updateSttVisibility();
-    if (sttBackendSelect.value === 'openrouter') refreshSttModels();
-  });
-  const syncTtsSegment = bindSegment('tts_backend_seg', ttsBackendSelect, () => {
-    updateTtsVisibility();
-    if (ttsBackendSelect.value === 'openrouter') loadTtsCatalogue();
-  });
 
   // ---- OpenRouter -------------------------------------------------------
 
@@ -241,6 +361,83 @@
   let apiKeySet = false;
   /// Set when the user presses Remove, applied on save.
   let clearApiKey = false;
+  /// Same pair of flags for the Groq key, tracked separately so removing one
+  /// provider's credential never touches the other's.
+  let groqKeySet = false;
+  let clearGroqApiKey = false;
+
+  function renderGroqKeyStatus(hint) {
+    if (clearGroqApiKey) {
+      groqKeyStatus.textContent = 'Key will be removed when you save.';
+      groqKeyInput.placeholder = 'gsk_…';
+      return;
+    }
+    if (groqKeySet) {
+      groqKeyStatus.textContent = `A key is saved${hint ? ` (${hint})` : ''}. Leave empty to keep it.`;
+      groqKeyInput.placeholder = '•••••••• saved';
+    } else {
+      groqKeyStatus.textContent = 'No key saved yet.';
+      groqKeyInput.placeholder = 'gsk_…';
+    }
+  }
+
+  /// Groq needs a saved key even to enumerate models, so an empty catalogue
+  /// here usually means "save the key first" rather than "network down".
+  async function loadGroqModels() {
+    groqModelInfo.textContent = 'Loading models…';
+    try {
+      const res = await fetch('/api/openrouter/models?provider=groq');
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || res.statusText);
+      }
+      const data = await res.json();
+      const models = data.models || [];
+      groqModelList.innerHTML = models.map((m) => `<option value="${m.id}">${m.name}</option>`).join('');
+      groqModelInfo.textContent = models.length
+        ? `${models.length} models available.`
+        : 'No models returned — save a Groq API key first, then reload.';
+    } catch (e) {
+      groqModelList.innerHTML = '';
+      groqModelInfo.textContent = `Could not load the model list (${e.message}). Type a model id instead.`;
+    }
+  }
+
+  clearGroqKeyBtn.addEventListener('click', () => {
+    clearGroqApiKey = true;
+    groqKeyInput.value = '';
+    renderGroqKeyStatus('');
+  });
+  groqKeyInput.addEventListener('input', () => {
+    if (groqKeyInput.value) clearGroqApiKey = false;
+    renderGroqKeyStatus('');
+  });
+  reloadGroqModelsBtn.addEventListener('click', loadGroqModels);
+
+  testGroqBtn.addEventListener('click', async () => {
+    testGroqBtn.disabled = true;
+    groqTestStatus.style.color = '';
+    groqTestStatus.textContent = 'Testing…';
+    try {
+      const res = await fetch('/api/openrouter/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'groq',
+          api_key: groqKeyInput.value,
+          model: groqModelInput.value,
+        }),
+      });
+      const data = await res.json();
+      groqTestStatus.textContent = data.message;
+      groqTestStatus.style.color = data.ok ? 'var(--success)' : 'var(--danger)';
+    } catch (e) {
+      groqTestStatus.textContent = `Test failed: ${e.message}`;
+      groqTestStatus.style.color = 'var(--danger)';
+    } finally {
+      testGroqBtn.disabled = false;
+    }
+  });
 
   /// Each stage shows only the half that's in use, so "offline" doesn't leave
   /// a cloud key field on screen and vice versa. The local model select stays
@@ -251,8 +448,12 @@
     if (localEl) localEl.hidden = online;
   }
 
+  /// Three-way now (local / OpenRouter / Groq), so this can't use the
+  /// two-state `showBackendHalf` helper the other stages share.
   function updateBackendVisibility() {
-    showBackendHalf(backendSelect.value === 'openrouter', openrouterFields, llmLocalFields);
+    const kind = backendSelect.value;
+    openrouterFields.hidden = kind !== 'openrouter';
+    groqFields.hidden = kind !== 'groq';
   }
 
   function renderKeyStatus(hint) {
@@ -337,7 +538,7 @@
   }
 
   function updateSttVisibility() {
-    showBackendHalf(sttBackendSelect.value === 'openrouter', sttFields, sttLocalFields);
+    showBackendHalf(sttBackendSelect.value === 'openrouter', sttFields, null);
   }
 
   sttBackendSelect.addEventListener('change', () => {
@@ -376,7 +577,7 @@
   }
 
   function updateTtsVisibility() {
-    showBackendHalf(ttsBackendSelect.value === 'openrouter', ttsFields, ttsLocalFields);
+    showBackendHalf(ttsBackendSelect.value === 'openrouter', ttsFields, null);
   }
 
   ttsBackendSelect.addEventListener('change', () => {
@@ -462,20 +663,289 @@
   });
 
   /// What the server actually booted with, so saving can tell the difference
-  /// between "saved" and "saved, but not live until you restart".
-  const loadedModelPaths = {
+  /// between "saved" and "saved, but not live until you restart". Model paths
+  /// and the context window are both fixed when the model loads.
+  const loadedRestartOnly = {
     llm_model_path: '',
     embedding_model_path: '',
     asr_model_path: '',
+    llm_n_ctx: 0,
   };
 
   async function loadModels(selectedLlm, selectedEmbedding, selectedAsr) {
     const res = await fetch('/api/models');
     if (!res.ok) return;
     const models = await res.json();
+    availableModels = models;
     fillModelSelect(llmSelect, models.llm, selectedLlm);
     fillModelSelect(embeddingSelect, models.embedding, selectedEmbedding);
     fillModelSelect(asrSelect, models.asr || [], selectedAsr);
+    renderMemory();
+  }
+
+  // ---- Memory tab ---------------------------------------------------------
+
+  function mb(x) { return `${Math.round(x).toLocaleString()} MB`; }
+
+  function selectedOption(select, list) {
+    return (list || []).find((o) => o.path === select.value) || null;
+  }
+
+  /// Recomputes the Memory tab from the *current form state* — not from what
+  /// the server has saved, which is the point: it has to answer "would this
+  /// fit?" before you save and restart.
+  ///
+  /// Writes into fixed cells rather than rebuilding the table. The table holds
+  /// the <select>s themselves, so re-rendering its markup would destroy the
+  /// very control the user is interacting with mid-change.
+  function renderMemory() {
+    const totalCell = document.getElementById('mem-total');
+    if (!totalCell) return;
+
+    const val = (id) => (document.getElementById(id) || {}).value;
+    const put = (id, mbytes) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = mbytes === null ? '—' : mb(mbytes);
+    };
+
+    let gpuMb = 0;
+    let cpuMb = 0;
+    const charge = (mbytes, device) => {
+      if (device === 'gpu') gpuMb += mbytes; else cpuMb += mbytes;
+      return mbytes;
+    };
+
+    // Selecting an online backend does NOT free the offline model's memory:
+    // startup loads TTS, the LLM and whisper-server unconditionally, because
+    // each online backend falls back to its local engine the moment a cloud
+    // request fails. Showing those rows as 0 would be the single most
+    // misleading number here — it would say a config fits when nothing about
+    // its footprint changed.
+    const ttsLocal = val('tts_backend') === 'local';
+    const llmLocal = val('llm_backend') === 'local';
+    const sttLocal = val('stt_backend') === 'local';
+
+    const ttsDev = val('tts_device');
+    put('mem-est-tts', charge(
+      (availableModels.tts_bytes || 0) / 1048576 +
+        (ttsDev === 'gpu' ? OVERHEAD_MB.ttsGpu : OVERHEAD_MB.ttsCpu), ttsDev));
+
+    const llmDev = val('llm_device');
+    const llmOpt = selectedOption(llmSelect, availableModels.llm);
+    const nCtx = Number(val('llm_n_ctx')) || 2048;
+    const kvMb = llmOpt && llmOpt.kv_bytes_per_token
+      ? (llmOpt.kv_bytes_per_token * nCtx) / 1048576 : 0;
+    put('mem-est-llm', charge(
+      (llmOpt ? llmOpt.size_bytes : 0) / 1048576 + kvMb + OVERHEAD_MB.llmFixed, llmDev));
+
+    const sttDev = val('stt_device');
+    const sttOpt = selectedOption(asrSelect, availableModels.asr);
+    put('mem-est-stt', charge(
+      (sttOpt ? sttOpt.size_bytes : 0) / 1048576 +
+        (sttDev === 'gpu' ? OVERHEAD_MB.sttGpu : OVERHEAD_MB.sttCpu), sttDev));
+
+    // Retrieval is the one stage whose cost comes and goes during a run: it
+    // loads on the first knowledge question and is dropped again after the
+    // idle window. Charged in full anyway — the budget has to hold at the
+    // moment it *is* loaded, which is exactly when everything else is busy.
+    const ragDev = val('rag_device');
+    const ragOpt = selectedOption(embeddingSelect, availableModels.embedding);
+    put('mem-est-rag', charge(
+      (ragOpt ? ragOpt.size_bytes : 0) / 1048576 +
+        (ragDev === 'gpu' ? OVERHEAD_MB.ragGpu : OVERHEAD_MB.ragCpu), ragDev));
+
+    put('mem-est-base', charge(OVERHEAD_MB.base, 'cpu'));
+
+    // Charged once for the process, and only when something is on the GPU —
+    // an all-CPU configuration pays none of it.
+    const anyGpu = [ttsDev, llmDev, sttDev, ragDev].some((d) => d === 'gpu');
+    const cudaCell = document.getElementById('mem-cuda-dev');
+    if (cudaCell) cudaCell.textContent = anyGpu ? 'GPU' : '—';
+    put('mem-est-cuda', anyGpu ? charge(OVERHEAD_MB.cudaRuntime, 'gpu') : null);
+
+    const totalMb = gpuMb + cpuMb;
+    const ceilingPct = Number(val('memory_budget_percent')) || 85;
+    const ceilingMb = (memTotalMb * ceilingPct) / 100;
+    const freeMb = Math.max(0, ceilingMb - totalMb);
+    overBudget = totalMb > ceilingMb;
+
+    document.getElementById('mem-total-gpu').textContent = `${mb(gpuMb)} GPU`;
+    totalCell.textContent = mb(totalMb);
+
+    const bar = document.getElementById('mem-bar');
+    const pct = (v) => `${Math.max(0, Math.min(100, (v / memTotalMb) * 100))}%`;
+    if (!overBudget) {
+      bar.innerHTML =
+        `<span class="mem-seg-gpu" style="width:${pct(gpuMb)}" title="GPU ${mb(gpuMb)}"></span>` +
+        `<span class="mem-seg-cpu" style="width:${pct(cpuMb)}" title="CPU ${mb(cpuMb)}"></span>` +
+        `<span class="mem-seg-free" style="width:${pct(memTotalMb - totalMb)}"></span>`;
+    } else {
+      bar.innerHTML = '<span class="mem-seg-over" style="width:100%"></span>';
+    }
+    const mark = document.getElementById('mem-ceiling-mark');
+    if (mark) mark.textContent = `Ceiling ${ceilingPct}% = ${mb(ceilingMb)}`;
+
+    const v = document.getElementById('mem-verdict');
+    if (overBudget) {
+      v.className = 'verdict-bad';
+      v.textContent = `${mb(totalMb - ceilingMb)} over the ${ceilingPct}% ceiling — saving is blocked.`;
+    } else if (freeMb < 512) {
+      v.className = 'verdict-warn';
+      v.textContent = `Fits, ${mb(freeMb)} under the ceiling. Watch the startup log.`;
+    } else {
+      v.className = 'verdict-ok';
+      v.textContent = `Fits with ${mb(freeMb)} to spare.`;
+    }
+
+    const notes = [];
+    const online = [!ttsLocal && 'speech', !llmLocal && 'the language model', !sttLocal && 'transcription']
+      .filter(Boolean);
+    if (online.length) {
+      notes.push(`${online.join(' and ')} set to online — still counted, because the offline model ` +
+        'stays loaded as fallback.');
+    }
+    if (llmLocal && llmOpt && llmOpt.train_context && nCtx > llmOpt.train_context) {
+      notes.push(`Context ${nCtx.toLocaleString()} exceeds ${llmOpt.filename}'s trained ` +
+        `${llmOpt.train_context.toLocaleString()} — the extra KV cache cannot be used.`);
+    }
+    // How far the estimate is from the machine, for the config actually
+    // running. Shown rather than hidden: it is the only honest way to convey
+    // how much to trust the number, and it caught this estimator
+    // under-predicting by 2GB.
+    if (memLive && !dirty) {
+      const actual = (memLive.processes || []).reduce((a, p) => a + p.rss_mb, 0);
+      if (actual > 0) {
+        const ragMb = Number(
+          (document.getElementById('mem-est-rag').textContent || '0').replace(/[^0-9]/g, '')) || 0;
+        const comparable = ragLoadedNow ? totalMb : totalMb - ragMb;
+        const diff = comparable - actual;
+        const idleNote = ragLoadedNow ? '' : ' (excluding retrieval, currently unloaded)';
+        notes.push(`Estimate is ${mb(Math.abs(diff))} ${diff >= 0 ? 'above' : 'below'} actual` +
+          `${idleNote} (${diff >= 0 ? '+' : ''}${((diff / actual) * 100).toFixed(1)}%).`);
+      }
+    }
+    document.getElementById('mem-basis').textContent = notes.join(' ');
+
+    updateSaveGate();
+  }
+
+  /// Restarts `robot-server` and waits for it to come back.
+  ///
+  /// The settings that need this — model paths, compute devices, the context
+  /// window — are exactly the ones people change most on the Memory tab, and
+  /// "now go and restart it yourself" is a strange thing to ask of someone who
+  /// just used a web UI. `/api/system/restart` re-execs the binary, so the
+  /// server is unreachable for the ~30-60s it takes to reload the models.
+  ///
+  /// Polls rather than reloading immediately: reloading into a server that is
+  /// still loading a 2GB model gives a connection error, which reads like the
+  /// restart failed when it is merely in progress.
+  async function restartServer() {
+    saveStatus.textContent = 'Restarting…';
+
+    // Note the *old* process's uptime first. Waiting for "health responds"
+    // alone is a race: the server re-execs a moment after replying, so a poll
+    // that lands in that window gets a healthy answer from the process that is
+    // about to disappear, and the page reloads into a dying server. Uptime
+    // going backwards is unambiguous proof the new image is the one serving.
+    let before = null;
+    try {
+      before = (await (await fetch('/api/system', { cache: 'no-store' })).json()).uptime_seconds;
+    } catch (e) { /* fall back to plain reachability below */ }
+
+    try {
+      const res = await fetch('/api/system/restart', { method: 'POST' });
+      if (!res.ok) throw new Error(res.statusText);
+    } catch (e) {
+      // A dropped connection here is expected-ish — the process may exec
+      // before the response drains. Fall through to polling either way.
+    }
+
+    // Generous: a cold load of the LLM + whisper + TTS is tens of seconds on
+    // this board (a warm page cache makes it ~3s), and giving up early would
+    // be worse than waiting.
+    const deadline = Date.now() + 120000;
+    await new Promise((r) => setTimeout(r, 1500));
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`/api/system?t=${Date.now()}`, { cache: 'no-store' });
+        if (res.ok) {
+          const now = (await res.json()).uptime_seconds;
+          // `before === null` means we never got a baseline, so fall back to
+          // plain reachability rather than hanging forever.
+          if (before === null || now < before) {
+            saveStatus.textContent = 'Restarted — reloading.';
+            location.reload();
+            return;
+          }
+        }
+      } catch (e) {
+        /* still down */
+      }
+      const left = Math.ceil((deadline - Date.now()) / 1000);
+      saveStatus.textContent = `Restarting… (${left}s left)`;
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    saveStatus.textContent = 'Restart is taking longer than expected — check the server log.';
+  }
+
+  /// Blocks Save while the selection exceeds the ceiling.
+  ///
+  /// Deliberately blunt: the button is shared by every tab, so this also stops
+  /// unrelated edits from being saved. That is the intended reading of "when
+  /// over limit, save button disabled" — a config that cannot load is not
+  /// worth persisting, and the fix (pick a smaller model, or raise the
+  /// ceiling) is two controls away on this same page.
+  function updateSaveGate() {
+    if (!saveBtn) return;
+    saveBtn.disabled = overBudget;
+    saveBtn.title = overBudget
+      ? 'Over the memory ceiling — reduce a model or raise the ceiling on the Memory tab.'
+      : '';
+    if (overBudget) {
+      dirtyStatus.textContent = 'Over memory ceiling — cannot save';
+      dirtyStatus.className = 'verdict-bad';
+    } else if (dirtyStatus.className === 'verdict-bad') {
+      dirtyStatus.className = '';
+      dirtyStatus.textContent = dirty ? 'Unsaved changes' : '';
+    }
+  }
+
+  /// Live actuals, polled while the Memory tab is open. Deliberately separate
+  /// from the estimate: this is what the machine reports, and where the two
+  /// disagree it is the estimate that is wrong.
+  async function refreshMemLive() {
+    const el = document.getElementById('mem-live');
+    if (!el) return;
+    try {
+      const res = await fetch('/api/system');
+      if (!res.ok) return;
+      const d = await res.json();
+      memLive = d;
+      memTotalMb = d.memory.total_mb || memTotalMb;
+      const procs = (d.processes || [])
+        .map((p) => `<tr><td>${p.name}</td><td class="num">${mb(p.rss_mb)}</td></tr>`)
+        .join('');
+      // Retrieval is the one model that comes and goes during a run, so its
+      // residency is worth stating outright — the estimate charges it in full
+      // regardless, and without this there is no way to tell whether the row
+      // is costing anything right now.
+      let ragRow = '';
+      try {
+        const h = await (await fetch('/api/health', { cache: 'no-store' })).json();
+        ragLoadedNow = !!h.rag_embedder_loaded;
+        ragRow = `<tr><td>Retrieval model</td><td class="num">${
+          ragLoadedNow ? 'loaded' : 'unloaded (idle)'}</td></tr>`;
+      } catch (e) { /* leave it out rather than blocking the table */ }
+      el.innerHTML =
+        '<tr><th>Process</th><th class="num">Resident</th></tr>' + procs + ragRow +
+        `<tr><td>Available</td><td class="num">${mb(d.memory.available_mb)}</td></tr>` +
+        `<tr><td>Swap in use</td><td class="num">${mb(d.memory.swap_used_mb)}</td></tr>` +
+        `<tr class="total"><td>Pool</td><td class="num">${mb(d.memory.total_mb)}</td></tr>`;
+      renderMemory();
+    } catch (e) {
+      /* transient — the next tick retries */
+    }
   }
 
   async function loadVoices(selected) {
@@ -510,7 +980,13 @@
     clearApiKey = false;
     apiKeyInput.value = '';
     renderKeyStatus(cfg.openrouter_api_key_hint || '');
+    groqKeySet = !!cfg.groq_api_key_set;
+    clearGroqApiKey = false;
+    groqKeyInput.value = '';
+    groqModelInput.value = cfg.groq_model || '';
+    renderGroqKeyStatus(cfg.groq_api_key_hint || '');
     updateBackendVisibility();
+    if (backendSelect.value === 'groq') loadGroqModels();
     sttBackendSelect.value = cfg.stt_backend || 'local';
     sttModelInput.value = cfg.openrouter_stt_model || '';
     updateSttVisibility();
@@ -523,9 +999,17 @@
     }
     fields.conversation_resume_minutes.value = cfg.conversation_resume_minutes;
     fields.speaker_volume.value = cfg.speaker_volume;
+    fields.mic_gain.value = cfg.mic_gain;
     fields.extraction_prompt.value = cfg.extraction_prompt;
     fields.vad_mode.value = cfg.vad_mode;
+    fields.vad_trailing_silence_ms.value = cfg.vad_trailing_silence_ms;
+    fields.vad_min_speech_ms.value = cfg.vad_min_speech_ms;
     fields.ack_phrase.value = cfg.ack_phrase;
+    fields.backchannel_phrase.value = cfg.backchannel_phrase;
+    // Falls back to the pre-0023 singular phrase so a deployment that
+    // customized it sees its own wording here, not the stock list.
+    fields.backchannel_phrases.value = cfg.backchannel_phrases || cfg.backchannel_phrase || '';
+    backchannelSelect.value = cfg.backchannel_enabled ? 'true' : 'false';
     fields.vocabulary_hints.value = cfg.vocabulary_hints;
     fields.wake_phrase.value = cfg.wake_phrase;
     fields.robot_mode.value = cfg.robot_mode || 'wake_word';
@@ -539,18 +1023,39 @@
     fields.llm_device.value = cfg.llm_device || 'gpu';
     fields.stt_device.value = cfg.stt_device || 'gpu';
     fields.tts_device.value = cfg.tts_device || 'gpu';
+    fields.rag_device.value = cfg.rag_device || 'gpu';
+    // Defaults to CPU, unlike every other stage.
+    fields.wakeword_device.value = cfg.wakeword_device || 'cpu';
+    fields.llm_temperature.value = cfg.llm_temperature;
+    fields.asr_temperature.value = cfg.asr_temperature;
+    fields.memory_budget_percent.value = String(cfg.memory_budget_percent);
+    fields.rag_idle_unload_seconds.value = String(cfg.rag_idle_unload_seconds);
+    fields.llm_top_p.value = cfg.llm_top_p;
+    fields.llm_max_tokens.value = cfg.llm_max_tokens;
+    fields.llm_voice_max_tokens.value = cfg.llm_voice_max_tokens;
+    fields.llm_n_ctx.value = cfg.llm_n_ctx;
+    fields.tts_steps.value = cfg.tts_steps;
+    fields.tts_first_chunk_steps.value = cfg.tts_first_chunk_steps;
+    fields.tts_speed.value = cfg.tts_speed;
+    document.getElementById('llm_temperature_out').textContent = Number(cfg.llm_temperature).toFixed(2);
+    document.getElementById('asr_temperature_out').textContent = Number(cfg.asr_temperature).toFixed(2);
+    document.getElementById('llm_top_p_out').textContent = Number(cfg.llm_top_p).toFixed(2);
+    document.getElementById('tts_speed_out').textContent = Number(cfg.tts_speed).toFixed(2);
+    document.getElementById('tts_steps_out').textContent = String(cfg.tts_steps);
+    document.getElementById('tts_first_chunk_steps_out').textContent = String(cfg.tts_first_chunk_steps);
     document.getElementById('wake_threshold_out').textContent = Number(cfg.wake_threshold).toFixed(2);
     document.getElementById('rag_document_similarity_threshold_out').textContent =
       Number(cfg.rag_document_similarity_threshold).toFixed(2);
     document.getElementById('speaker_volume_out').textContent = Number(cfg.speaker_volume).toFixed(2);
+    document.getElementById('mic_gain_out').textContent = Number(cfg.mic_gain).toFixed(1);
+    document.getElementById('vad_trailing_silence_ms_out').textContent = String(cfg.vad_trailing_silence_ms);
+    document.getElementById('vad_min_speech_ms_out').textContent = String(cfg.vad_min_speech_ms);
     await loadVoices(cfg.tts_voice);
-    loadedModelPaths.llm_model_path = cfg.llm_model_path || '';
-    loadedModelPaths.embedding_model_path = cfg.embedding_model_path || '';
-    loadedModelPaths.asr_model_path = cfg.asr_model_path || '';
+    loadedRestartOnly.llm_model_path = cfg.llm_model_path || '';
+    loadedRestartOnly.embedding_model_path = cfg.embedding_model_path || '';
+    loadedRestartOnly.asr_model_path = cfg.asr_model_path || '';
+    loadedRestartOnly.llm_n_ctx = cfg.llm_n_ctx;
     await loadModels(cfg.llm_model_path, cfg.embedding_model_path, cfg.asr_model_path);
-    syncLlmSegment();
-    syncSttSegment();
-    syncTtsSegment();
     loading = false;
     markClean();
   }
@@ -738,11 +1243,23 @@
       // so a blank field can never silently wipe a working key.
       openrouter_api_key: apiKeyInput.value,
       clear_openrouter_api_key: clearApiKey,
+      groq_model: groqModelInput.value.trim(),
+      groq_api_key: groqKeyInput.value,
+      clear_groq_api_key: clearGroqApiKey,
       conversation_resume_minutes: Number(fields.conversation_resume_minutes.value),
       speaker_volume: Number(fields.speaker_volume.value),
+      mic_gain: Number(fields.mic_gain.value),
       extraction_prompt: fields.extraction_prompt.value,
       vad_mode: fields.vad_mode.value,
+      vad_trailing_silence_ms: Number(fields.vad_trailing_silence_ms.value),
+      vad_min_speech_ms: Number(fields.vad_min_speech_ms.value),
       ack_phrase: fields.ack_phrase.value,
+      backchannel_phrase: fields.backchannel_phrase.value,
+      backchannel_phrases: fields.backchannel_phrases.value,
+      asr_temperature: Number(fields.asr_temperature.value),
+      memory_budget_percent: Number(fields.memory_budget_percent.value),
+      rag_idle_unload_seconds: Number(fields.rag_idle_unload_seconds.value),
+      backchannel_enabled: backchannelSelect.value === 'true',
       vocabulary_hints: fields.vocabulary_hints.value,
       wake_phrase: fields.wake_phrase.value,
       robot_mode: fields.robot_mode.value,
@@ -755,6 +1272,16 @@
       llm_device: fields.llm_device.value,
       stt_device: fields.stt_device.value,
       tts_device: fields.tts_device.value,
+      rag_device: fields.rag_device.value,
+      wakeword_device: fields.wakeword_device.value,
+      llm_temperature: Number(fields.llm_temperature.value),
+      llm_top_p: Number(fields.llm_top_p.value),
+      llm_max_tokens: Number(fields.llm_max_tokens.value),
+      llm_voice_max_tokens: Number(fields.llm_voice_max_tokens.value),
+      llm_n_ctx: Number(fields.llm_n_ctx.value),
+      tts_steps: Number(fields.tts_steps.value),
+      tts_first_chunk_steps: Number(fields.tts_first_chunk_steps.value),
+      tts_speed: Number(fields.tts_speed.value),
       llm_model_path: llmSelect.value,
       embedding_model_path: embeddingSelect.value,
       asr_model_path: asrSelect.value,
@@ -770,19 +1297,14 @@
       setTimeout(() => { saveStatus.textContent = ''; }, 3000);
       return;
     }
-    // Model paths aren't hot-reloadable, so saying just "Saved." would be
-    // misleading — the models actually running are still the old ones.
-    const modelChanged = ['llm_model_path', 'embedding_model_path', 'asr_model_path']
-      .some((k) => body[k] !== loadedModelPaths[k]);
-    if (modelChanged) {
-      Object.assign(loadedModelPaths, {
-        llm_model_path: body.llm_model_path,
-        embedding_model_path: body.embedding_model_path,
-        asr_model_path: body.asr_model_path,
-      });
+    // Model paths and the context window aren't hot-reloadable, so saying
+    // just "Saved." would be misleading — what's running is still the old one.
+    const restartKeys = Object.keys(loadedRestartOnly);
+    const needsRestart = restartKeys.some((k) => body[k] !== loadedRestartOnly[k]);
+    if (needsRestart) {
+      for (const k of restartKeys) loadedRestartOnly[k] = body[k];
       markClean();
-      saveStatus.textContent = 'Saved — restart robot-server to load the new model.';
-      setTimeout(() => { saveStatus.textContent = ''; }, 10000);
+      await restartServer();
     } else {
       markClean();
       saveStatus.textContent = 'Saved.';
@@ -790,6 +1312,15 @@
     }
     // Re-read so the key status reflects what the server actually stored
     // (and so a removal clears the "a key is saved" line).
+    if (groqKeyInput.value || clearGroqApiKey) {
+      groqKeyInput.value = '';
+      clearGroqApiKey = false;
+      const fresh = await fetch('/api/config').then((r) => r.json()).catch(() => null);
+      if (fresh) {
+        groqKeySet = !!fresh.groq_api_key_set;
+        renderGroqKeyStatus(fresh.groq_api_key_hint || '');
+      }
+    }
     if (apiKeyInput.value || clearApiKey) {
       apiKeyInput.value = '';
       clearApiKey = false;

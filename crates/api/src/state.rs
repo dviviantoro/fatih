@@ -56,6 +56,12 @@ pub struct AppState {
     /// `/config`'s "Text-to-speech backend" — see `tts::SpeechEngine`.
     pub tts: Arc<tts::SpeechEngine>,
     pub voice_styles: Arc<HashMap<String, Arc<tts::Style>>>,
+    /// The device the local TTS engine **actually** loaded on (`"gpu"` or
+    /// `"cpu"`), which is not always the one `/config` asked for: a GPU load
+    /// can fail on memory pressure and fall back to the CPU, costing roughly
+    /// 12x per sentence (~2.5s vs ~0.20s). Surfaced through `/api/health` so
+    /// that degradation is visible instead of hiding in the startup log.
+    pub tts_device_in_use: &'static str,
     /// Broadcasts hands-free orchestrator state transitions (wake/listen/
     /// speak/...) for the `/ws/status` dashboard feed. Present even when the
     /// orchestrator loop itself isn't running (no mic/speaker attached) —
@@ -70,6 +76,10 @@ pub struct AppState {
     /// `/ws/voice` session (each session runs its own `orchestrator::run_with`
     /// instance, same as the physical hands-free loop).
     pub wakeword_paths: orchestrator::WakewordPaths,
+    /// Whether the wake-word models run on the GPU. Defaults to false; see
+    /// `db::AppConfig::wakeword_device` for why the GPU is the wrong home for
+    /// them on this board.
+    pub wakeword_on_gpu: bool,
     /// Exposed via `/api/server-info` so LAN clients loading the page over
     /// plain HTTP (an insecure context, where `navigator.mediaDevices` is
     /// unavailable) can redirect themselves to the HTTPS listener.

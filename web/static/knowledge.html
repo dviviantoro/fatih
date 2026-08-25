@@ -46,6 +46,9 @@
     display: none; font-size: 0.76rem; white-space: pre-wrap; word-break: break-word;
     background: var(--surface-2); padding: 0.85rem; border-radius: var(--radius-sm); margin: 0;
   }
+  /* An <a> so the PDF opens in the browser's own viewer in a new tab —
+     styled to sit flush with the real buttons next to it. */
+  .view-btn { display: inline-block; text-decoration: none; }
 </style>
 </head>
 <body>
@@ -53,9 +56,7 @@
   <a class="brand" href="/">Home</a>
   <div class="links">
     <a href="/chat">Chat</a>
-    <a href="/voice">Voice</a>
-    <a href="/ptt">Phone Mic</a>
-    <a href="/handsfree">Hands-free</a>
+    <a href="/headless">Headless</a>
     <a href="/knowledge" class="current">Knowledge</a>
     <a href="/monitor">Monitor</a>
     <a href="/config">Config</a>
@@ -63,7 +64,7 @@
 </nav>
 <div class="page wide">
   <h1>Knowledge</h1>
-  <div id="dropzone">Drag &amp; drop a PDF, TXT, or MD file here, or click to choose one.</div>
+  <div id="dropzone">Drag &amp; drop a PDF, TXT, or MD file here, or click to choose one. Up to 32&nbsp;MB.</div>
   <input type="file" id="file-input" accept=".pdf,.txt,.md" style="display:none">
   <table class="card">
     <thead><tr><th>Title</th><th>Status</th><th>Chunks</th><th>Uploaded</th><th>Summary / Topics</th><th></th></tr></thead>

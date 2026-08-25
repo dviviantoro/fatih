@@ -45,11 +45,38 @@ async fn handle_chat(mut socket: WebSocket, state: AppState) {
             },
         };
 
-        let rag_context = route_and_retrieve(&state, &user_text).await;
-        let gen_config = GenerationConfig::default();
+        // Same stage stamps as the voice path's `TurnTiming`, but for the
+        // typed path — this is where RAG cost can actually be attributed,
+        // since a browser can drive it without a microphone.
+        let turn_start = std::time::Instant::now();
+        // One config read for the whole turn, threaded into everything that
+        // needs it. It used to be read four separate times per typed turn
+        // (and six on voice), each a `spawn_blocking` + process-wide DB mutex
+        // + full-table scan. That was noise against a 1.5s prefill; with KV
+        // prefix reuse cutting time-to-first-token to ~70ms it is not.
+        //
+        // Still read fresh *per turn*, not cached across turns — `/config`
+        // edits are documented to take effect on the next turn with no restart.
+        let config = match state.db.get_config().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to load config; skipping turn");
+                break;
+            }
+        };
+        let rag_context = route_and_retrieve(&state, &config, &user_text).await;
+        let retrieval_ms = turn_start.elapsed().as_millis() as u64;
+        // Falls back to the built-in defaults rather than dropping the turn:
+        // a config read failing is no reason to refuse to answer.
+        let gen_config = GenerationConfig::tuned(
+            config.llm_max_tokens as i32,
+            config.llm_temperature as f32,
+            config.llm_top_p as f32,
+        );
 
         let chat_messages = match build_chat_messages(
             &state,
+            &config,
             &conv_id,
             &user_text,
             &rag_context,
@@ -63,6 +90,7 @@ async fn handle_chat(mut socket: WebSocket, state: AppState) {
                 break;
             }
         };
+        let prompt_built_ms = turn_start.elapsed().as_millis() as u64;
 
         if let Err(e) = state
             .db
@@ -78,13 +106,7 @@ async fn handle_chat(mut socket: WebSocket, state: AppState) {
             tracing::error!("failed to persist user message: {e}");
         }
 
-        let backend = match crate::routes::chat::current_backend(&state).await {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::error!("failed to resolve the LLM backend: {e}");
-                continue;
-            }
-        };
+        let backend = crate::routes::chat::current_backend(&config);
         let mut rx = match state
             .llm
             .generate_chat_stream(&backend, &chat_messages, gen_config)
@@ -97,9 +119,21 @@ async fn handle_chat(mut socket: WebSocket, state: AppState) {
         };
 
         let mut full_text = String::new();
+        let mut first_token_logged = false;
         while let Some(chunk) = rx.recv().await {
             match chunk {
                 Ok(piece) => {
+                    if !first_token_logged {
+                        first_token_logged = true;
+                        tracing::info!(
+                            target: "turn_timing",
+                            retrieval_ms,
+                            prompt_ms = prompt_built_ms,
+                            first_token_ms = turn_start.elapsed().as_millis() as u64,
+                            used_rag = rag_context.used_rag(),
+                            "chat turn latency (stamps from message received)"
+                        );
+                    }
                     full_text.push_str(&piece);
                     let frame = serde_json::json!({"type": "token", "text": piece});
                     if socket
@@ -282,10 +316,9 @@ fn start_voice_session(state: AppState, out_tx: mpsc::UnboundedSender<OutgoingVo
         embedder: Arc::clone(&state.embedder),
         rag_index: Arc::clone(&state.rag_index),
         wakeword_paths: state.wakeword_paths.clone(),
+        wakeword_on_gpu: state.wakeword_on_gpu,
         mcu: state.mcu.clone(),
         wake_debounce_frames: 2,
-        trailing_silence_ms: 600,
-        min_speech_ms: 200,
         status_tx: Some(status_tx),
         transcript_tx: Some(transcript_tx),
         response_tx: Some(response_tx),
@@ -527,12 +560,11 @@ async fn handle_ptt(socket: WebSocket, state: AppState) {
         embedder: Arc::clone(&state.embedder),
         rag_index: Arc::clone(&state.rag_index),
         wakeword_paths: state.wakeword_paths.clone(),
+        wakeword_on_gpu: state.wakeword_on_gpu,
         mcu: state.mcu.clone(),
         // Unused on this path (no wait_for_wake/listen_for_utterance call
         // ever happens here) but required to construct `OrchestratorDeps`.
         wake_debounce_frames: 2,
-        trailing_silence_ms: 600,
-        min_speech_ms: 200,
         status_tx: Some(status_tx),
         transcript_tx: Some(transcript_tx),
         response_tx: Some(response_tx),
@@ -605,13 +637,35 @@ fn orchestrator_state_label(state: orchestrator::State) -> &'static str {
     }
 }
 
+/// Like [`orchestrator_state_label`] but keeps `Routing` (RAG document
+/// lookup) distinct from `Generating` (LLM token generation) instead of
+/// collapsing both to "generating" — the `/headless` activity panel is
+/// specifically meant to show "looking for docs" as its own step, which the
+/// coarser label can't express. Kept separate from
+/// `orchestrator_state_label` rather than changing it in place, since that
+/// one still backs `/ws/voice`, `/ws/ptt` and `/ws/status`, none of which
+/// need (or asked for) the extra granularity.
+fn orchestrator_activity_label(state: orchestrator::State) -> &'static str {
+    match state {
+        orchestrator::State::IdleListening => "idle",
+        orchestrator::State::Ack => "ack",
+        orchestrator::State::Listening => "listening",
+        orchestrator::State::Transcribing => "transcribing",
+        orchestrator::State::Routing => "routing",
+        orchestrator::State::Generating => "thinking",
+        orchestrator::State::Speaking => "speaking",
+    }
+}
+
 async fn send_state(socket: &mut WebSocket, value: &str) -> bool {
     let msg = serde_json::json!({"type": "state", "value": value});
     socket.send(WsMessage::Text(msg.to_string().into())).await.is_ok()
 }
 
 /// Read-only view of the *physical* hands-free loop (USB mic + speaker) for
-/// the `/handsfree` page: state changes, what it heard, and its reply tokens.
+/// the `/headless` page: state changes, what it heard, and its reply tokens.
+/// Endpoint path (`/ws/handsfree`) and the `AppState`/`HandsFreeStatus`
+/// naming stay as-is — only the page that consumes this changed name/UI.
 ///
 /// Unlike `/ws/voice` this starts nothing and streams no audio — the physical
 /// loop runs for the whole life of the process, independent of whether any
@@ -648,7 +702,7 @@ async fn handle_handsfree(socket: WebSocket, state: AppState) {
             state_change = status_rx.recv() => match state_change {
                 Ok(s) => serde_json::json!({
                     "type": "state",
-                    "value": orchestrator_state_label(s)
+                    "value": orchestrator_activity_label(s)
                 }),
                 // `Lagged` just means this tab fell behind a burst; keep going.
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,

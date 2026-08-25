@@ -22,6 +22,66 @@ use tokio::sync::mpsc;
 use crate::{ChatMessage, GenerationConfig, LlmError};
 
 const API_BASE: &str = "https://openrouter.ai/api/v1";
+const GROQ_API_BASE: &str = "https://api.groq.com/openai/v1";
+
+/// Which OpenAI-compatible cloud service a request goes to.
+///
+/// Both providers speak the same `/chat/completions` and `/models` dialect,
+/// so they share one client — only the base URL, the courtesy headers, and
+/// the name used in error messages differ. Groq is worth having alongside
+/// OpenRouter specifically because its inference is fast enough that a cloud
+/// round-trip can beat local generation on this board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudProvider {
+    OpenRouter,
+    Groq,
+}
+
+impl CloudProvider {
+    /// Parses the `llm_backend` config value. Anything unrecognized (including
+    /// `"local"`) is not a cloud provider.
+    pub fn from_kind(kind: &str) -> Option<Self> {
+        if kind.eq_ignore_ascii_case("openrouter") {
+            Some(Self::OpenRouter)
+        } else if kind.eq_ignore_ascii_case("groq") {
+            Some(Self::Groq)
+        } else {
+            None
+        }
+    }
+
+    pub fn base_url(&self) -> &'static str {
+        match self {
+            Self::OpenRouter => API_BASE,
+            Self::Groq => GROQ_API_BASE,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::OpenRouter => "OpenRouter",
+            Self::Groq => "Groq",
+        }
+    }
+
+    /// OpenRouter uses these to attribute traffic on its dashboard; Groq
+    /// ignores them, so they are only sent where they mean something.
+    fn attribution_headers(&self) -> bool {
+        matches!(self, Self::OpenRouter)
+    }
+}
+
+/// Applies provider-specific headers to a request builder.
+fn with_provider_headers(
+    req: reqwest::RequestBuilder,
+    provider: CloudProvider,
+) -> reqwest::RequestBuilder {
+    if provider.attribution_headers() {
+        req.header("HTTP-Referer", REFERER).header("X-Title", TITLE)
+    } else {
+        req
+    }
+}
 
 /// Sent so usage shows up sensibly in an OpenRouter dashboard rather than as
 /// anonymous traffic. Neither header is required by the API.
@@ -182,7 +242,11 @@ impl OpenRouterClient {
     /// Turns a non-2xx response into an error carrying the API's own message
     /// where there is one — "No auth credentials found" is far more useful to
     /// show in `/config` than a bare 401.
-    async fn error_from(status: reqwest::StatusCode, body: String) -> LlmError {
+    async fn error_from(
+        provider: CloudProvider,
+        status: reqwest::StatusCode,
+        body: String,
+    ) -> LlmError {
         let detail = serde_json::from_str::<ErrorEnvelope>(&body)
             .map(|e| e.error.message)
             .unwrap_or_else(|_| {
@@ -192,7 +256,10 @@ impl OpenRouterClient {
                     body.chars().take(300).collect()
                 }
             });
-        LlmError::Cloud(format!("OpenRouter request failed ({status}): {detail}"))
+        LlmError::Cloud(format!(
+            "{} request failed ({status}): {detail}",
+            provider.name()
+        ))
     }
 
     /// Streams assistant text pieces, matching `LlmEngine::generate_chat_stream`'s
@@ -200,6 +267,7 @@ impl OpenRouterClient {
     /// identical whichever backend produced the tokens.
     pub fn chat_stream(
         &self,
+        provider: CloudProvider,
         api_key: &str,
         model: &str,
         messages: &[ChatMessage],
@@ -212,15 +280,15 @@ impl OpenRouterClient {
         let model = model.to_string();
 
         tokio::spawn(async move {
-            let response = http
-                .post(format!("{API_BASE}/chat/completions"))
-                .bearer_auth(&key)
-                .header("HTTP-Referer", REFERER)
-                .header("X-Title", TITLE)
-                .timeout(REQUEST_TIMEOUT)
-                .json(&body)
-                .send()
-                .await;
+            let response = with_provider_headers(
+                http.post(format!("{}/chat/completions", provider.base_url()))
+                    .bearer_auth(&key),
+                provider,
+            )
+            .timeout(REQUEST_TIMEOUT)
+            .json(&body)
+            .send()
+            .await;
 
             let response = match response {
                 Ok(r) => r,
@@ -238,7 +306,7 @@ impl OpenRouterClient {
             if !response.status().is_success() {
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
-                let _ = tx.send(Err(Self::error_from(status, body).await)).await;
+                let _ = tx.send(Err(Self::error_from(provider, status, body).await)).await;
                 return;
             }
 
@@ -315,10 +383,15 @@ impl OpenRouterClient {
 
     /// Every model OpenRouter currently offers, sorted by id. No API key
     /// required, so `/config` can populate its dropdown before one is saved.
-    pub async fn list_models(&self) -> Result<Vec<OpenRouterModel>, LlmError> {
+    pub async fn list_models(
+        &self,
+        provider: CloudProvider,
+        api_key: &str,
+    ) -> Result<Vec<OpenRouterModel>, LlmError> {
         let response = self
             .http
-            .get(format!("{API_BASE}/models"))
+            .get(format!("{}/models", provider.base_url()))
+            .bearer_auth(api_key)
             .timeout(HELPER_TIMEOUT)
             .send()
             .await
@@ -329,7 +402,7 @@ impl OpenRouterClient {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Err(Self::error_from(status, body).await);
+            return Err(Self::error_from(provider, status, body).await);
         }
 
         let envelope: ModelsEnvelope = response
@@ -366,7 +439,12 @@ impl OpenRouterClient {
     /// One tiny real completion, so `/config`'s "Test connection" button can
     /// tell "the key works" apart from "the key is wrong" apart from "there is
     /// no route to the internet" — each of which needs a different fix.
-    pub async fn test(&self, api_key: &str, model: &str) -> Result<String, LlmError> {
+    pub async fn test(
+        &self,
+        provider: CloudProvider,
+        api_key: &str,
+        model: &str,
+    ) -> Result<String, LlmError> {
         let messages = [ChatMessage {
             role: "user".to_string(),
             content: "Reply with the single word: ok".to_string(),
@@ -377,10 +455,9 @@ impl OpenRouterClient {
         };
         let response = self
             .http
-            .post(format!("{API_BASE}/chat/completions"))
+            .post(format!("{}/chat/completions", provider.base_url()));
+        let response = with_provider_headers(response, provider)
             .bearer_auth(api_key)
-            .header("HTTP-Referer", REFERER)
-            .header("X-Title", TITLE)
             .timeout(HELPER_TIMEOUT)
             .json(&Self::body(model, &messages, &config, false))
             .send()
@@ -390,7 +467,7 @@ impl OpenRouterClient {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Err(Self::error_from(status, body).await);
+            return Err(Self::error_from(provider, status, body).await);
         }
 
         let envelope: CompletionEnvelope = response
