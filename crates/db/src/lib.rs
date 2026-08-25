@@ -45,6 +45,9 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "../migrations/0024_filler_rewording_and_memory_budget.sql"
         )),
+        M::up(include_str!(
+            "../migrations/0025_memory_ceiling_semantics.sql"
+        )),
     ])
 }
 
@@ -325,7 +328,7 @@ impl Db {
                 // Floor of 50%: below that the tab would call almost every
                 // real configuration over budget and stop being usable.
                 memory_budget_percent: clamped(
-                    map.remove("memory_budget_percent"), 85.0, 50.0, 100.0,
+                    map.remove("memory_budget_percent"), 100.0, 50.0, 100.0,
                 ) as i64,
                 llm_max_tokens: clamped(map.remove("llm_max_tokens"), 512, 16, 4096),
                 llm_voice_max_tokens: clamped(map.remove("llm_voice_max_tokens"), 120, 16, 2048),

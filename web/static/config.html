@@ -474,10 +474,10 @@
         <div class="field mem-controls">
           <label for="memory_budget_percent">Ceiling</label>
           <select id="memory_budget_percent">
-            <option value="80">80% &mdash; cautious</option>
-            <option value="85">85% &mdash; recommended</option>
-            <option value="90">90% &mdash; tight</option>
-            <option value="100">100% &mdash; no limit</option>
+            <option value="80">80% &mdash; very cautious</option>
+            <option value="85">85% &mdash; cautious</option>
+            <option value="90">90%</option>
+            <option value="100">100% &mdash; recommended</option>
           </select>
           <button type="button" class="help-badge" data-help="help-ceiling" aria-expanded="false">?</button>
           <label for="rag_idle_unload_seconds" style="margin-left:1.2rem">Unload retrieval after</label>
@@ -490,9 +490,17 @@
           <button type="button" class="help-badge" data-help="help-ragidle" aria-expanded="false">?</button>
         </div>
         <div class="help-body" id="help-ceiling" hidden>
-          <p>Saving is blocked above this share of the pool. Not 100% by default because the last few
-            hundred megabytes are not usable in practice &mdash; a GPU allocation that cannot be met
-            does not fail loudly, it quietly drops that stage to the CPU.</p>
+          <p>Saving is blocked above this share of the memory <strong>actually free</strong> &mdash;
+            total RAM minus whatever other apps on this board are holding right now. That subtraction
+            matters: measured here, other processes held 1.2&nbsp;GB, so a ceiling set as a share of
+            <em>total</em> RAM came out <em>above</em> the memory that existed, and happily approved a
+            combination that then pushed transcription off the GPU at startup.</p>
+          <p>100% is the recommendation because the estimate above is already deliberately
+            conservative &mdash; it reads roughly 10% high while models are still cold, so that
+            padding is the safety margin. Drop to 90% or 85% if you want a harder stop, or if you
+            expect to start something else memory-hungry while the robot runs.</p>
+          <p>Remember the number moves. Close a browser or an editor on this board and the ceiling
+            rises; a stage that would not fit a moment ago may fit now.</p>
         </div>
         <div class="help-body" id="help-ragidle" hidden>
           <p>The retrieval model (~450&nbsp;MB) loads on the first knowledge question and is dropped

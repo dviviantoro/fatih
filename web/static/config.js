@@ -197,6 +197,16 @@
   /// comparing that total against a process that has since evicted it would
   /// report a ~500MB overestimate that is really just the model being idle.
   let ragLoadedNow = true;
+  /// Resident memory held by everything that is *not* robot-server or its
+  /// whisper-server child, from `/api/system`.
+  ///
+  /// The ceiling used to be a percentage of total RAM, which is wrong on a
+  /// machine that runs anything else at all: with ~1.2GB held by other
+  /// processes the 85%-of-total ceiling came out at 6,476MB against a pool
+  /// of only 6,385MB actually reachable — a limit above the amount of memory
+  /// that existed. That is how a configuration reported as 'fits with 99MB
+  /// to spare' pushed whisper off the GPU on startup.
+  let memOthersMb = 0;
 
 
   function formatSize(bytes) {
@@ -764,8 +774,10 @@
     put('mem-est-cuda', anyGpu ? charge(OVERHEAD_MB.cudaRuntime, 'gpu') : null);
 
     const totalMb = gpuMb + cpuMb;
-    const ceilingPct = Number(val('memory_budget_percent')) || 85;
-    const ceilingMb = (memTotalMb * ceilingPct) / 100;
+    const ceilingPct = Number(val('memory_budget_percent')) || 100;
+    // Against what the robot can actually reach, not total RAM.
+    const usablePoolMb = Math.max(0, memTotalMb - memOthersMb);
+    const ceilingMb = (usablePoolMb * ceilingPct) / 100;
     const freeMb = Math.max(0, ceilingMb - totalMb);
     overBudget = totalMb > ceilingMb;
 
@@ -773,17 +785,21 @@
     totalCell.textContent = mb(totalMb);
 
     const bar = document.getElementById('mem-bar');
-    const pct = (v) => `${Math.max(0, Math.min(100, (v / memTotalMb) * 100))}%`;
+    const pct = (v) => `${Math.max(0, Math.min(100, (v / (usablePoolMb || memTotalMb)) * 100))}%`;
     if (!overBudget) {
       bar.innerHTML =
         `<span class="mem-seg-gpu" style="width:${pct(gpuMb)}" title="GPU ${mb(gpuMb)}"></span>` +
         `<span class="mem-seg-cpu" style="width:${pct(cpuMb)}" title="CPU ${mb(cpuMb)}"></span>` +
-        `<span class="mem-seg-free" style="width:${pct(memTotalMb - totalMb)}"></span>`;
+        `<span class="mem-seg-free" style="width:${pct(usablePoolMb - totalMb)}"></span>`;
     } else {
       bar.innerHTML = '<span class="mem-seg-over" style="width:100%"></span>';
     }
     const mark = document.getElementById('mem-ceiling-mark');
-    if (mark) mark.textContent = `Ceiling ${ceilingPct}% = ${mb(ceilingMb)}`;
+    if (mark) {
+      mark.textContent = memOthersMb > 0
+        ? `Ceiling ${mb(ceilingMb)} (${ceilingPct}% of ${mb(usablePoolMb)} free after ${mb(memOthersMb)} used by other apps)`
+        : `Ceiling ${ceilingPct}% = ${mb(ceilingMb)}`;
+    }
 
     const v = document.getElementById('mem-verdict');
     if (overBudget) {
@@ -923,6 +939,11 @@
       const d = await res.json();
       memLive = d;
       memTotalMb = d.memory.total_mb || memTotalMb;
+      const robotMb = (d.processes || []).reduce((a, p) => a + p.rss_mb, 0);
+      // `used_mb` counts every process, so the remainder is everything the
+      // robot is competing with. Clamped at 0 because the two readings come
+      // from separate /proc samples and can disagree by a few MB.
+      memOthersMb = Math.max(0, (d.memory.used_mb || 0) - robotMb);
       const procs = (d.processes || [])
         .map((p) => `<tr><td>${p.name}</td><td class="num">${mb(p.rss_mb)}</td></tr>`)
         .join('');
@@ -939,6 +960,7 @@
       } catch (e) { /* leave it out rather than blocking the table */ }
       el.innerHTML =
         '<tr><th>Process</th><th class="num">Resident</th></tr>' + procs + ragRow +
+        `<tr><td>Other apps on this board</td><td class="num">${mb(memOthersMb)}</td></tr>` +
         `<tr><td>Available</td><td class="num">${mb(d.memory.available_mb)}</td></tr>` +
         `<tr><td>Swap in use</td><td class="num">${mb(d.memory.swap_used_mb)}</td></tr>` +
         `<tr class="total"><td>Pool</td><td class="num">${mb(d.memory.total_mb)}</td></tr>`;
