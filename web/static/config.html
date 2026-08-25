@@ -279,34 +279,6 @@
           <p class="hint">Lower = easier to trigger (and more false wakes); higher = stricter.</p>
           <div class="row"><input type="range" id="wake_threshold" min="0" max="1" step="0.01"><output id="wake_threshold_out"></output></div>
         </div>
-        <div class="field">
-          <label for="vad_mode">Voice detection mode</label>
-          <p class="hint">How aggressively room noise is rejected. <code>quality</code> is the most
-            sensitive and the best default for a mic that isn't right next to your mouth;
-            <code>very aggressive</code> needs loud, close-talking speech but rejects noise
-            hardest.</p>
-          <select id="vad_mode">
-            <option value="quality">Quality (most sensitive)</option>
-            <option value="low_bitrate">Low bitrate</option>
-            <option value="aggressive">Aggressive</option>
-            <option value="very_aggressive">Very aggressive (least sensitive)</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="vad_trailing_silence_ms">End-of-speech pause (ms)</label>
-          <p class="hint">How long the robot waits in silence before deciding you've finished
-            talking. This is dead air on <em>every</em> turn — nothing starts until it
-            elapses — so it sets the floor on how fast a reply can possibly come.
-            Lower it for snappier turn-taking; raise it if the robot cuts you off when you
-            pause mid-sentence. Default 350.</p>
-          <div class="row"><input type="range" id="vad_trailing_silence_ms" min="150" max="1200" step="50"><output id="vad_trailing_silence_ms_out"></output></div>
-        </div>
-        <div class="field">
-          <label for="vad_min_speech_ms">Minimum speech length (ms)</label>
-          <p class="hint">How much speech must accumulate before a silence can end the
-            utterance. Stops a cough or a door from being treated as a question. Default 200.</p>
-          <div class="row"><input type="range" id="vad_min_speech_ms" min="50" max="1000" step="50"><output id="vad_min_speech_ms_out"></output></div>
-        </div>
       </fieldset>
 
       <fieldset>
@@ -522,6 +494,38 @@
     </section>
     <!-- ================================== STT ================================= -->
     <section class="tabpanel" data-panel="stt" hidden>
+      <fieldset>
+        <legend>Voice detection &mdash; sensitivity</legend>
+        <p class="hint">How the robot decides you are speaking and when you have stopped. These are the knobs to reach for when it cuts you off mid-sentence, or keeps listening after you finish. They apply to the hands-free loop and the phone mic alike, and take effect on the next wake &mdash; no restart.</p>
+        <div class="field">
+          <label for="vad_mode">Voice detection mode</label>
+          <p class="hint">How aggressively room noise is rejected. <code>quality</code> is the most
+            sensitive and the best default for a mic that isn't right next to your mouth;
+            <code>very aggressive</code> needs loud, close-talking speech but rejects noise
+            hardest.</p>
+          <select id="vad_mode">
+            <option value="quality">Quality (most sensitive)</option>
+            <option value="low_bitrate">Low bitrate</option>
+            <option value="aggressive">Aggressive</option>
+            <option value="very_aggressive">Very aggressive (least sensitive)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="vad_trailing_silence_ms">End-of-speech pause (ms)</label>
+          <p class="hint">How long the robot waits in silence before deciding you've finished
+            talking. This is dead air on <em>every</em> turn — nothing starts until it
+            elapses — so it sets the floor on how fast a reply can possibly come.
+            Lower it for snappier turn-taking; raise it if the robot cuts you off when you
+            pause mid-sentence. Default 350.</p>
+          <div class="row"><input type="range" id="vad_trailing_silence_ms" min="150" max="1200" step="50"><output id="vad_trailing_silence_ms_out"></output></div>
+        </div>
+        <div class="field">
+          <label for="vad_min_speech_ms">Minimum speech length (ms)</label>
+          <p class="hint">How much speech must accumulate before a silence can end the
+            utterance. Stops a cough or a door from being treated as a question. Default 200.</p>
+          <div class="row"><input type="range" id="vad_min_speech_ms" min="50" max="1000" step="50"><output id="vad_min_speech_ms_out"></output></div>
+        </div>
+      </fieldset>
       <fieldset class="model-config">
         <div class="legend">Online backend</div>
         <p class="hint">Credentials and cloud model choice. Costs no local memory &mdash; pick <em>which</em> backend runs on the <a href="#memory">Memory</a> tab.</p>
@@ -706,6 +710,40 @@
 
     <!-- ================================== RAG ================================= -->
     <section class="tabpanel" data-panel="rag" hidden>
+
+      <fieldset>
+        <legend>Deep knowledge extraction</legend>
+        <p class="hint">Summaries, topics and named entities are written by the <strong>language
+          model</strong>, not the retrieval model &mdash; retrieval only turns text into vectors.
+          So extraction quality is normally capped by whatever chat model fits beside speech and
+          the wake word.
+          <button type="button" class="help-badge" data-help="help-deep" aria-expanded="false">?</button></p>
+        <div class="help-body" id="help-deep" hidden>
+          <p>With this on, an upload only chunks and embeds &mdash; fast, and the document is
+            searchable straight away, just without summaries. Press <strong>Run deep extraction</strong>
+            on the <a href="/knowledge">Knowledge</a> page and the server restarts into a mode that
+            loads <em>only</em> the model below plus the embedder, writes the metadata, and restarts
+            back.</p>
+          <p>The robot is offline for the length of the pass &mdash; that is the trade being made,
+            since the point is to hand the conversational models' memory to a bigger one. Measured
+            on this board there is room for about 5&nbsp;GB of weights that way, which is enough for
+            the 7B. Extraction is a batch job, so if it will only fit on the CPU it still runs,
+            just slowly.</p>
+        </div>
+        <div class="field">
+          <label for="deep_extraction_enabled">Defer extraction to a separate pass</label>
+          <select id="deep_extraction_enabled">
+            <option value="false">Off &mdash; extract during upload with the chat model</option>
+            <option value="true">On &mdash; upload is fast, extract later with a big model</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="extraction_llm_model_path">Extraction model</label>
+          <p class="hint">Loaded only during the pass. Leave as the chat model to change nothing.</p>
+          <select id="extraction_llm_model_path"></select>
+        </div>
+        <p class="hint" id="last-extraction-report"></p>
+      </fieldset>
 
       <fieldset>
         <legend>Retrieval tuning</legend>

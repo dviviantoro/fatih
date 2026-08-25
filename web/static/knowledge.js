@@ -185,3 +185,64 @@
 
   fetchDocuments();
 })();
+
+// ---- Deep extraction ------------------------------------------------------
+//
+// Summaries/topics/entities come from the LLM. When `deep_extraction_enabled`
+// is on, uploads skip that step (fast, and the document is searchable
+// immediately) and it is done here instead — by a server that has re-exec'd
+// with every other model unloaded, so a much larger LLM fits.
+(() => {
+  const bar = document.getElementById('extract-bar');
+  const btn = document.getElementById('extract-btn');
+  const msg = document.getElementById('extract-msg');
+  const status = document.getElementById('extract-status');
+  if (!bar || !btn) return;
+
+  async function refresh() {
+    try {
+      const docs = await (await fetch('/api/documents', { cache: 'no-store' })).json();
+      const list = Array.isArray(docs) ? docs : (docs.documents || []);
+      const waiting = list.filter((d) => d.awaiting_extraction).length;
+      bar.style.display = waiting ? 'flex' : 'none';
+      msg.textContent = waiting
+        ? `${waiting} document(s) are searchable but have no summaries yet.`
+        : '';
+    } catch (e) { /* leave the bar as-is */ }
+  }
+
+  btn.addEventListener('click', async () => {
+    if (!confirm(
+      'Run deep extraction?\n\nThe robot goes offline while a larger model writes the '
+      + 'summaries, then comes back on its own. This can take several minutes.')) return;
+    btn.disabled = true;
+    status.textContent = 'Starting…';
+    try {
+      const res = await fetch('/api/documents/extract', { method: 'POST' });
+      const data = await res.json();
+      if (!data.started) { status.textContent = data.message; btn.disabled = false; return; }
+      status.textContent = data.message;
+      // Poll until the server comes back. Far longer than the config page's
+      // restart wait: this is a batch job over every queued chunk, not a
+      // reload, and giving up early would look like a failure that isn't one.
+      const deadline = Date.now() + 45 * 60 * 1000;
+      await new Promise((r) => setTimeout(r, 3000));
+      while (Date.now() < deadline) {
+        try {
+          const h = await fetch(`/api/health?t=${Date.now()}`, { cache: 'no-store' });
+          if (h.ok) { status.textContent = 'Finished — reloading.'; location.reload(); return; }
+        } catch (e) { /* still down */ }
+        const mins = Math.round((deadline - Date.now()) / 60000);
+        status.textContent = `Extracting… robot is offline (up to ${mins} min left)`;
+        await new Promise((r) => setTimeout(r, 4000));
+      }
+      status.textContent = 'Still running after 45 minutes — check the server log.';
+    } catch (e) {
+      status.textContent = `Failed: ${e.message}`;
+      btn.disabled = false;
+    }
+  });
+
+  refresh();
+  setInterval(refresh, 10000);
+})();

@@ -30,6 +30,11 @@ pub struct Document {
     pub topics: Vec<String>,
     pub chunk_count: i64,
     pub created_at: String,
+    /// Chunked and embedded (so searchable) but still without LLM-written
+    /// summary/topics/entities — see migration 0026. Drives the "run deep
+    /// extraction" prompt on the knowledge page.
+    #[serde(default)]
+    pub awaiting_extraction: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -239,6 +244,27 @@ pub struct AppConfig {
     /// satisfied does not fail loudly — it silently drops the stage to the
     /// CPU, and TTS pays ~12x per sentence for that.
     pub memory_budget_percent: i64,
+    /// A `.gguf` to load *instead of* the chat model when running deep
+    /// extraction, which happens with every other model unloaded.
+    ///
+    /// Summaries, topics and entities come from the LLM — the embedding model
+    /// only makes vectors — so extraction quality is normally capped by
+    /// whatever chat model fits beside TTS, whisper and the wake word. With
+    /// those gone there is room for something several times larger, and it
+    /// only has to be resident for the length of the batch. Empty = reuse the
+    /// chat model, making the feature a no-op rather than an error.
+    pub extraction_llm_model_path: String,
+    /// Whether uploads defer metadata extraction to that separate pass.
+    ///
+    /// Off: uploads extract inline with the chat model, as before. On: an
+    /// upload stores chunks and embeddings only — searchable immediately, but
+    /// without summaries until deep extraction is run.
+    pub deep_extraction_enabled: bool,
+    /// One-line summary of the most recent deep-extraction pass, e.g.
+    /// "2 document(s), 37 chunk(s), 184s". Written by the `--extract-only`
+    /// process, which has no web server of its own to report through, and read
+    /// by `/config` after the restart.
+    pub last_extraction_report: String,
     /// Hard cap on reply length for **typed** chat, where a longer on-screen
     /// answer costs nothing but time to read. See
     /// [`Self::llm_voice_max_tokens`] for the spoken path, which is capped
@@ -522,6 +548,9 @@ pub struct AppConfigUpdate {
     pub asr_temperature: Option<f64>,
     pub rag_idle_unload_seconds: Option<i64>,
     pub memory_budget_percent: Option<i64>,
+    pub extraction_llm_model_path: Option<String>,
+    pub deep_extraction_enabled: Option<bool>,
+    pub last_extraction_report: Option<String>,
     pub vocabulary_hints: Option<String>,
     pub default_language: Option<String>,
     pub wake_phrase: Option<String>,

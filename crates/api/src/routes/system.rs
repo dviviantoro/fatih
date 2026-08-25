@@ -24,6 +24,86 @@ pub async fn get_system_stats(State(state): State<AppState>) -> Result<Json<Syst
 }
 
 #[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ExtractionResponse {
+    pub started: bool,
+    pub documents: usize,
+    pub message: String,
+}
+
+/// Starts a deep-extraction pass: re-execs into `--extract-only`, which loads
+/// a large LLM with nothing else resident, fills in summaries/topics/entities
+/// for every queued document, and re-execs back.
+///
+/// The robot is unavailable for the length of the pass. That is inherent —
+/// the whole point is to hand the conversational models' memory to a bigger
+/// one — so this refuses to start when there is nothing queued rather than
+/// taking the robot down for no reason.
+#[utoipa::path(
+    post,
+    path = "/api/documents/extract",
+    tag = "documents",
+    responses((status = 200, description = "Pass started or nothing to do", body = ExtractionResponse))
+)]
+pub async fn start_extraction(
+    State(state): State<AppState>,
+) -> Result<Json<ExtractionResponse>, ApiError> {
+    let pending = state.db.list_documents_awaiting_extraction().await?;
+    if pending.is_empty() {
+        return Ok(Json(ExtractionResponse {
+            started: false,
+            documents: 0,
+            message: "Nothing is waiting on extraction.".to_string(),
+        }));
+    }
+
+    let asr_pid = state.asr.local().subprocess_pid();
+    let count = pending.len();
+    tracing::warn!(documents = count, "deep extraction requested — re-exec'ing into --extract-only");
+
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if let Some(pid) = asr_pid {
+            // Same reasoning as `restart_server`: re-exec keeps our PID, so
+            // PDEATHSIG never fires and the child would survive holding port
+            // 8090 — and its ~1GB, which is memory the extraction model wants.
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+                let mut status: libc::c_int = 0;
+                libc::waitpid(pid as i32, &mut status, 0);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot resolve own executable");
+                return;
+            }
+        };
+        let mut args: Vec<String> = std::env::args().skip(1).collect();
+        if !args.iter().any(|a| a == "--extract-only") {
+            args.push("--extract-only".to_string());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let err = std::process::Command::new(&exe).args(&args).exec();
+            tracing::error!(error = %err, "failed to re-exec into extraction mode");
+        }
+    });
+
+    Ok(Json(ExtractionResponse {
+        started: true,
+        documents: count,
+        message: format!(
+            "Extracting {count} document(s) with the large model. The robot is offline until \
+             it finishes, then comes back automatically."
+        ),
+    }))
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct RestartResponse {
     pub restarting: bool,
     pub message: String,

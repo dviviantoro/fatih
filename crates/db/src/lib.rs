@@ -48,6 +48,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "../migrations/0025_memory_ceiling_semantics.sql"
         )),
+        M::up(include_str!("../migrations/0026_deep_extraction.sql")),
     ])
 }
 
@@ -327,6 +328,16 @@ impl Db {
                 ) as i64,
                 // Floor of 50%: below that the tab would call almost every
                 // real configuration over budget and stop being usable.
+                extraction_llm_model_path: map
+                    .remove("extraction_llm_model_path")
+                    .unwrap_or_default(),
+                deep_extraction_enabled: map
+                    .remove("deep_extraction_enabled")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false),
+                last_extraction_report: map
+                    .remove("last_extraction_report")
+                    .unwrap_or_default(),
                 memory_budget_percent: clamped(
                     map.remove("memory_budget_percent"), 100.0, 50.0, 100.0,
                 ) as i64,
@@ -576,6 +587,15 @@ impl Db {
             if let Some(v) = update.memory_budget_percent {
                 set_config_value(&tx, "memory_budget_percent", &v.to_string())?;
             }
+            if let Some(v) = &update.extraction_llm_model_path {
+                set_config_value(&tx, "extraction_llm_model_path", v)?;
+            }
+            if let Some(v) = update.deep_extraction_enabled {
+                set_config_value(&tx, "deep_extraction_enabled", if v { "1" } else { "0" })?;
+            }
+            if let Some(v) = &update.last_extraction_report {
+                set_config_value(&tx, "last_extraction_report", v)?;
+            }
             if let Some(v) = &update.backchannel_phrase {
                 set_config_value(&tx, "backchannel_phrase", v)?;
             }
@@ -601,7 +621,8 @@ impl Db {
     pub async fn list_documents(&self) -> Result<Vec<Document>, DbError> {
         with_conn(self.conn.clone(), |conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, title, status, summary, topics, chunk_count, created_at
+                "SELECT id, title, status, summary, topics, chunk_count, created_at,
+                        awaiting_extraction
                  FROM documents ORDER BY created_at DESC",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -617,6 +638,7 @@ impl Db {
                         .unwrap_or_default(),
                     chunk_count: row.get(5)?,
                     created_at: row.get(6)?,
+                    awaiting_extraction: row.get::<_, i64>(7)? != 0,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -939,6 +961,52 @@ impl Db {
         .await
     }
 
+    /// Phase-2 variant of [`Self::finalize_document`] that leaves `language`
+    /// alone.
+    ///
+    /// Language is detected once in phase 1 from the *raw* document text
+    /// (`whatlang` over the whole thing), which phase 2 no longer has — it
+    /// works from chunk summaries. Reusing `finalize_document` here would
+    /// therefore need a language argument it cannot supply honestly, and
+    /// passing "unknown" would silently overwrite a correct detection with a
+    /// wrong one.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_document_metadata(
+        &self,
+        id: &str,
+        summary: &str,
+        topics: &[String],
+        keywords: &[String],
+        summary_embedding: &[f32],
+        chunk_count: i64,
+    ) -> Result<(), DbError> {
+        let id = id.to_string();
+        let summary = summary.to_string();
+        let topics_json =
+            serde_json::to_string(topics).map_err(|e| DbError::Internal(e.to_string()))?;
+        let keywords_json =
+            serde_json::to_string(keywords).map_err(|e| DbError::Internal(e.to_string()))?;
+        let embedding_blob = f32_slice_to_blob(summary_embedding);
+        with_conn(self.conn.clone(), move |conn| {
+            conn.execute(
+                "UPDATE documents SET status = 'ready', summary = ?1, topics = ?2,
+                    keywords = ?3, summary_embedding = ?4, chunk_count = ?5,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE id = ?6",
+                rusqlite::params![
+                    summary,
+                    topics_json,
+                    keywords_json,
+                    embedding_blob,
+                    chunk_count,
+                    id
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Persists the document-level summary/topics/embedding and marks the
     /// document `ready`, once ingestion of all its chunks has finished.
     #[allow(clippy::too_many_arguments)]
@@ -1023,6 +1091,87 @@ impl Db {
         })
         .await?;
         Ok(id)
+    }
+
+    /// Marks a document as having finished phase 1 (chunks + embeddings) but
+    /// still needing phase 2 (LLM summaries/topics/entities).
+    pub async fn set_awaiting_extraction(&self, id: &str, awaiting: bool) -> Result<(), DbError> {
+        let id = id.to_string();
+        with_conn(self.conn.clone(), move |conn| {
+            conn.execute(
+                "UPDATE documents SET awaiting_extraction = ?2 WHERE id = ?1",
+                rusqlite::params![id, if awaiting { 1 } else { 0 }],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// `(id, title)` of every document waiting on deep extraction, oldest
+    /// first so a queue that built up over several uploads is worked through
+    /// in the order they arrived.
+    pub async fn list_documents_awaiting_extraction(&self) -> Result<Vec<(String, String)>, DbError> {
+        with_conn(self.conn.clone(), move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title FROM documents
+                 WHERE awaiting_extraction = 1
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// `(chunk id, text)` for one document, in order — the input to phase 2.
+    ///
+    /// Returns every chunk, not just those missing a summary: re-running deep
+    /// extraction with a better model should be able to *replace* metadata
+    /// produced by a weaker one, which is most of the point of having the
+    /// setting at all.
+    pub async fn list_chunk_texts(&self, document_id: &str) -> Result<Vec<(String, String)>, DbError> {
+        let document_id = document_id.to_string();
+        with_conn(self.conn.clone(), move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, text FROM document_chunks
+                 WHERE document_id = ?1 ORDER BY chunk_index ASC",
+            )?;
+            let rows = stmt
+                .query_map([document_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Writes phase-2 metadata onto an existing chunk, leaving its text and
+    /// embedding untouched — those were settled in phase 1 and re-embedding
+    /// would invalidate the router index for no benefit.
+    pub async fn update_chunk_metadata(
+        &self,
+        chunk_id: &str,
+        summary: &str,
+        topics: &[String],
+        entities: &[DocumentChunkEntity],
+    ) -> Result<(), DbError> {
+        let chunk_id = chunk_id.to_string();
+        let summary = summary.to_string();
+        let topics_json =
+            serde_json::to_string(topics).map_err(|e| DbError::Internal(e.to_string()))?;
+        let entities_json =
+            serde_json::to_string(entities).map_err(|e| DbError::Internal(e.to_string()))?;
+        with_conn(self.conn.clone(), move |conn| {
+            conn.execute(
+                "UPDATE document_chunks SET summary = ?2, topics = ?3, entities = ?4 WHERE id = ?1",
+                rusqlite::params![chunk_id, summary, topics_json, entities_json],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Loads every `ready` document's summary + embedding, for building the

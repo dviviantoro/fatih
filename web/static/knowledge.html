@@ -66,6 +66,15 @@
   <h1>Knowledge</h1>
   <div id="dropzone">Drag &amp; drop a PDF, TXT, or MD file here, or click to choose one. Up to 32&nbsp;MB.</div>
   <input type="file" id="file-input" accept=".pdf,.txt,.md" style="display:none">
+  <!-- Only shown when documents are actually queued: this takes the robot
+       offline for the length of the pass, so it should not sit there inviting
+       a click that would do nothing. -->
+  <div id="extract-bar" class="card" style="display:none; padding:0.8rem 1rem; margin-bottom:1rem;
+       display:flex; align-items:center; gap:0.9rem; flex-wrap:wrap;">
+    <span id="extract-msg"></span>
+    <button type="button" class="btn-primary" id="extract-btn">Run deep extraction</button>
+    <span id="extract-status" style="font-size:0.85rem; color:var(--text-muted);"></span>
+  </div>
   <table class="card">
     <thead><tr><th>Title</th><th>Status</th><th>Chunks</th><th>Uploaded</th><th>Summary / Topics</th><th></th></tr></thead>
     <tbody id="doc-list"></tbody>

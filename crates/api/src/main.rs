@@ -145,6 +145,195 @@ fn spawn_orchestrator(
     })
 }
 
+/// Runs deep extraction for every document waiting on it, then re-execs back
+/// into normal mode.
+///
+/// Loads exactly two things: the extraction LLM and the embedding model. No
+/// TTS, no whisper, no wake word, no orchestrator — that is the entire point,
+/// and it is what leaves room for a model several times larger than the one
+/// that normally fits.
+///
+/// Never returns: it always ends in a re-exec (or an exit if that fails), so
+/// the robot comes back to a normal, fully-loaded state either way. A failure
+/// on one document is logged and the pass moves on — one unparseable PDF must
+/// not strand the rest of the queue, or leave the robot sitting in extraction
+/// mode.
+async fn run_extraction_pass(db: &db::Db, settings: &Settings, config: &db::AppConfig) {
+    let started = std::time::Instant::now();
+
+    let pending = match db.list_documents_awaiting_extraction().await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(error = %e, "could not list documents awaiting extraction");
+            Vec::new()
+        }
+    };
+    tracing::info!(documents = pending.len(), "deep extraction pass starting");
+
+    let mut docs_done = 0usize;
+    let mut chunks_done = 0usize;
+
+    if !pending.is_empty() {
+        // Empty means "reuse the chat model", which makes the feature a no-op
+        // improvement rather than a hard error on a fresh install.
+        let model_path = if config.extraction_llm_model_path.trim().is_empty() {
+            settings.models.llm_gguf_path.clone()
+        } else {
+            config.extraction_llm_model_path.clone()
+        };
+        let n_ctx = NonZeroU32::new(config.llm_n_ctx as u32)
+            .unwrap_or_else(|| NonZeroU32::new(2048).expect("2048 is nonzero"));
+
+        tracing::info!(path = %model_path, "loading extraction model (nothing else is resident)");
+        let engine = match llm::LlmEngine::load(Path::new(&model_path), 999, n_ctx) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "extraction model failed on the GPU; retrying on CPU. This is slow but \
+                     ingestion is a batch job, so slow is usually acceptable."
+                );
+                llm::LlmEngine::load(Path::new(&model_path), 0, n_ctx).ok()
+            }
+        };
+
+        match engine {
+            None => tracing::error!(
+                path = %model_path,
+                "extraction model would not load on GPU or CPU; leaving documents queued"
+            ),
+            Some(engine) => {
+                let llm = Arc::new(llm::ChatEngine::new(Arc::new(engine)));
+                let embedder = Arc::new(rag::SharedEmbeddingEngine::new_lazy(
+                    std::path::PathBuf::from(&settings.models.embedding_model_path),
+                    std::path::PathBuf::from(&settings.models.embedding_tokenizer_path),
+                    config.rag_device != "cpu",
+                ));
+
+                for (id, title) in &pending {
+                    tracing::info!(document_id = %id, title = %title, "extracting");
+                    let mut last_logged = 0usize;
+                    let mut progress = |done: usize, total: usize| {
+                        // Per-chunk logging would be noise on a long document;
+                        // every tenth is enough to see it is alive.
+                        if done == total || done - last_logged >= 10 {
+                            last_logged = done;
+                            tracing::info!(document_id = %id, done, total, "extraction progress");
+                        }
+                    };
+                    match rag::extract_pending_metadata(db, &llm, &embedder, id, &mut progress).await
+                    {
+                        Ok(()) => {
+                            docs_done += 1;
+                            chunks_done += db.list_chunk_texts(id).await.map(|c| c.len()).unwrap_or(0);
+                            tracing::info!(document_id = %id, "extraction complete");
+                        }
+                        Err(e) => {
+                            tracing::error!(document_id = %id, error = %e, "extraction failed");
+                            // Cleared regardless, so a document that fails
+                            // repeatedly does not re-trigger the pass forever.
+                            let _ = db.set_awaiting_extraction(id, false).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let elapsed = started.elapsed();
+    let report = format!(
+        "{docs_done} document(s), {chunks_done} chunk(s), {:.0}s",
+        elapsed.as_secs_f64()
+    );
+    tracing::info!(report = %report, "deep extraction pass finished; restarting normally");
+    // Stored so the UI can report what happened after the restart — the pass
+    // has no web server of its own to report through.
+    let _ = db
+        .update_config(db::AppConfigUpdate {
+            last_extraction_report: Some(report),
+            ..Default::default()
+        })
+        .await;
+
+    // Come back as a genuinely NEW process — spawn and exit, not `exec`.
+    //
+    // This is the one place re-exec is the wrong tool, and it took a measured
+    // failure to see why. `exec` keeps the same PID and, crucially, the same
+    // open file descriptors: the CUDA driver handle survives into the new
+    // image, so the GPU carveout the extraction model was holding is never
+    // released. Measured after the first attempt — 5,249MB of `MemAvailable`
+    // on the way back, and *both* the LLM and whisper still refused the GPU.
+    // Waiting longer cannot fix that, because nothing is pending; the memory
+    // is simply still attributed to a handle we carried across.
+    //
+    // Exiting drops every descriptor and lets the driver reclaim properly, so
+    // the replacement starts from a clean slate. It survives our exit by being
+    // reparented to init — deliberately *not* given `PR_SET_PDEATHSIG`, unlike
+    // the whisper-server child.
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot resolve own executable to restart");
+            return;
+        }
+    };
+    // Drop `--extract-only` so the replacement comes back as a normal server.
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--extract-only")
+        .collect();
+
+    let _ = std::process::Command::new("sync").status();
+
+    // Launched via `sh -c 'sleep N; exec ...'` so the replacement starts
+    // *after* this process is gone.
+    //
+    // Everything this process inherited across the re-exec into
+    // `--extract-only` is still held right now — including the listening
+    // socket on the web port, which is not CLOEXEC. Spawning the replacement
+    // directly meant it raced us and died on "port 8080 is already in use",
+    // leaving nothing running at all. The same inheritance is why the GPU
+    // carveout was never released; both only clear when this image exits.
+    let quoted: Vec<String> = std::iter::once(exe.to_string_lossy().into_owned())
+        .chain(args.iter().cloned())
+        .map(|a| format!("'{}'", a.replace('\'', r"'\''")))
+        .collect();
+    // 25s, not 5. Measured: at 5s the replacement started while the driver was
+    // still reclaiming the extraction model's ~5GB, and the LLM lost the GPU
+    // on the way back — 13s per reply instead of 3.5s. Extraction itself takes
+    // minutes, so this delay is free in context.
+    let script = format!("sleep 25; exec {}", quoted.join(" "));
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c").arg(&script);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        // New session, so the replacement is not killed along with whatever
+        // process group this pass was started in.
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                // Already a session leader is fine; anything else is not worth
+                // failing the restart over.
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::EPERM) {
+                    return Err(e);
+                }
+            }
+            Ok(())
+        });
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            tracing::info!(pid = child.id(), "spawned a fresh server; this process now exits so \
+                                              the GPU driver releases the extraction model");
+            // Exit rather than fall through: the whole point is for this
+            // process image to go away.
+            std::process::exit(0);
+        }
+        Err(e) => tracing::error!(error = %e, "failed to spawn the replacement server"),
+    }
+}
+
 /// Opens the microcontroller link if `/config` asks for one.
 ///
 /// Returns `None` on failure rather than aborting startup: a robot that can
@@ -481,6 +670,23 @@ fn init_logging() {
 ///
 /// A missing/unreadable `/proc/meminfo` (non-Linux, restricted container)
 /// just skips the check rather than blocking startup over it.
+/// `MemAvailable` in MB, or 0 if `/proc/meminfo` can't be read.
+///
+/// Used by the extraction pass to wait for the big model's memory to actually
+/// come back before re-exec'ing into a process that needs most of it.
+fn available_memory_mb() -> u64 {
+    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    meminfo
+        .lines()
+        .find(|l| l.starts_with("MemAvailable:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|kib| kib / 1024)
+        .unwrap_or(0)
+}
+
 fn check_available_memory() {
     const MIN_HEADROOM_KIB: u64 = 3_000_000; // ~2.9GB combined RAM+swap floor
     /// Real RAM wanted before loading, separate from the RAM+swap floor above:
@@ -557,6 +763,11 @@ async fn main() {
     // there also listening for "fatih" on the robot's own mic at the same
     // time as the phone, competing for the same conversation.
     let phone_mic_only = std::env::args().any(|a| a == "--phone-mic" || a == "-P");
+    // Internal: set by the /api/documents/extract endpoint when it re-execs.
+    // Not documented in run.sh because starting the server this way by hand
+    // would run a pass and then re-exec into normal mode, which is a strange
+    // thing to ask for deliberately.
+    let extract_only = std::env::args().any(|a| a == "--extract-only");
     if headless && phone_mic_only {
         tracing::error!(
             "--headless and --phone-mic are mutually exclusive: phone-mic mode needs the web \
@@ -658,6 +869,22 @@ async fn main() {
         "compute devices for the offline engines"
     );
 
+    // Deep-extraction pass: load a big LLM and nothing else, fill in the
+    // metadata for every document waiting on it, then re-exec back to normal.
+    //
+    // This runs as a distinct process mode rather than by unloading engines
+    // in place because `exec` hands every byte back to the kernel — weights,
+    // KV cache, CUDA contexts, the lot — with no unload path to get subtly
+    // wrong. The cost is that the robot is unavailable for the length of the
+    // pass, which is the trade the feature exists to make.
+    if extract_only {
+        run_extraction_pass(&db, &settings, &startup_config).await;
+        // `run_extraction_pass` re-execs and never returns; this is only
+        // reached if that failed, in which case exiting is right — the parent
+        // shell can restart us normally.
+        return;
+    }
+
     // TTS loads FIRST, ahead of the LLM, and that ordering is load-bearing.
     //
     // It used to load last and consequently never got the GPU: by then
@@ -705,59 +932,16 @@ async fn main() {
     ))));
     tracing::info!(device = tts_actual_device, "TTS model loaded");
 
-    tracing::info!(
-        path = %llm_gguf_path,
-        device = %startup_config.llm_device,
-        "loading LLM model (this can take a while on first load)"
-    );
-    // `/config`'s LLM context window. Restart-only, like the model path
-    // and device right above it. `get_config` already clamps this to a
-    // sane range, so the fallback only covers a 0 slipping through.
-    let llm_n_ctx = NonZeroU32::new(startup_config.llm_n_ctx as u32)
-        .unwrap_or_else(|| NonZeroU32::new(2048).expect("2048 is nonzero"));
-    // 0 offloaded layers == run entirely on the CPU cores.
-    let llm_engine = match llm::LlmEngine::load(
-        Path::new(&llm_gguf_path),
-        if llm_on_gpu { 999 } else { 0 },
-        llm_n_ctx,
-    ) {
-        Ok(engine) => engine,
-        // Same reasoning as the TTS fallback above: on this board the GPU
-        // shares one pool with everything else, so "the KV cache would not
-        // fit" is a memory-pressure condition, not a broken install. This
-        // used to `std::process::exit(1)` and really did take the whole
-        // server down — leaving no `/config` to change the device from, which
-        // is the worst possible response to a recoverable shortage.
-        Err(e) if llm_on_gpu => {
-            tracing::warn!(
-                error = %e,
-                "LLM failed to load on the GPU (usually memory pressure — the GPU shares \
-                 system RAM on this board); retrying on CPU. Replies will be markedly \
-                 slower. Free memory and restart, or lower /config's LLM context window."
-            );
-            match llm::LlmEngine::load(Path::new(&llm_gguf_path), 0, llm_n_ctx) {
-                Ok(engine) => engine,
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        "failed to load the LLM model on CPU as well — check what is holding \
-                         memory: ps -eo pid,rss,cmd --sort=-rss | head"
-                    );
-                    std::process::exit(1);
-                }
-            }
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "failed to load the LLM model");
-            std::process::exit(1);
-        }
-    };
-    // Wrapped in a `ChatEngine` so a turn can be routed to OpenRouter
-    // instead without unloading the local model — switching backends in
-    // /config is immediate and reversible, unlike changing model *paths*.
-    let llm_engine = Arc::new(llm::ChatEngine::new(Arc::new(llm_engine)));
-    tracing::info!("LLM model loaded");
-
+    // ASR loads BEFORE the LLM, for the same reason TTS does — see the note
+    // above. whisper.cpp's CUDA allocator is all-or-nothing: it either gets
+    // its weights *and* KV *and* compute buffers on the GPU or the whole
+    // engine falls back to the CPU. llama.cpp is the accommodating one, able
+    // to leave layers on the CPU via `n_gpu_layers` and carry on.
+    //
+    // Loading it last put it behind ~2.3GB of llama.cpp and it failed on a
+    // 92MB buffer, dropping transcription to the CPU — which for `medium`
+    // means roughly 8-11s per utterance instead of 0.54s. Degrading a few
+    // LLM layers to the CPU instead costs a fraction of that.
     tracing::info!(
         path = %whisper_model_path,
         "starting whisper-server for ASR"
@@ -821,6 +1005,118 @@ async fn main() {
     // reachable via `.local()` (the `/monitor` page needs its pid).
     let asr_engine = Arc::new(asr::TranscriptionEngine::new(Arc::new(asr_engine)));
     tracing::info!("ASR (whisper-server) ready");
+
+    tracing::info!(
+        path = %llm_gguf_path,
+        device = %startup_config.llm_device,
+        "loading LLM model (this can take a while on first load)"
+    );
+    // `/config`'s LLM context window. Restart-only, like the model path
+    // and device right above it. `get_config` already clamps this to a
+    // sane range, so the fallback only covers a 0 slipping through.
+    let llm_n_ctx = NonZeroU32::new(startup_config.llm_n_ctx as u32)
+        .unwrap_or_else(|| NonZeroU32::new(2048).expect("2048 is nonzero"));
+    // 0 offloaded layers == run entirely on the CPU cores.
+    let llm_engine = match llm::LlmEngine::load(
+        Path::new(&llm_gguf_path),
+        if llm_on_gpu { 999 } else { 0 },
+        llm_n_ctx,
+    ) {
+        Ok(engine) => engine,
+        // Same reasoning as the TTS fallback above: on this board the GPU
+        // shares one pool with everything else, so "the KV cache would not
+        // fit" is a memory-pressure condition, not a broken install. This
+        // used to `std::process::exit(1)` and really did take the whole
+        // server down — leaving no `/config` to change the device from, which
+        // is the worst possible response to a recoverable shortage.
+        Err(e) if llm_on_gpu => {
+            // Try the GPU a couple more times before conceding. A GPU load
+            // that fails here is usually *transient* on this board — the
+            // driver reclaiming a previous process's allocation, which takes
+            // seconds — and conceding immediately costs about 4x on every
+            // reply until the next restart. Falling back to the CPU is the
+            // right answer eventually, just not instantly.
+            let mut retried = None;
+            for attempt in 1..=3 {
+                std::thread::sleep(std::time::Duration::from_secs(6));
+                tracing::info!(
+                    attempt,
+                    available_mb = available_memory_mb(),
+                    "retrying the LLM on the GPU before falling back to CPU"
+                );
+                if let Ok(engine) = llm::LlmEngine::load(Path::new(&llm_gguf_path), 999, llm_n_ctx)
+                {
+                    retried = Some(engine);
+                    break;
+                }
+            }
+            if let Some(engine) = retried {
+                tracing::info!("LLM loaded on the GPU after a retry");
+                engine
+            } else {
+            tracing::warn!(
+                error = %e,
+                "LLM failed to load on the GPU (usually memory pressure — the GPU shares \
+                 system RAM on this board); retrying on CPU. Replies will be markedly \
+                 slower. Free memory and restart, or lower /config's LLM context window."
+            );
+            match llm::LlmEngine::load(Path::new(&llm_gguf_path), 0, llm_n_ctx) {
+                Ok(engine) => engine,
+                Err(e) => {
+                    // Do not give up yet. This is now reachable from a
+                    // *transient* shortage rather than a broken install: the
+                    // deep-extraction pass re-execs straight out of a process
+                    // that was holding several gigabytes, and a driver that
+                    // has not finished reclaiming leaves both GPU and CPU
+                    // loads failing for a few seconds. Exiting there killed
+                    // the robot immediately after a successful extraction.
+                    tracing::warn!(
+                        error = %e,
+                        available_mb = available_memory_mb(),
+                        "LLM failed on GPU and CPU; waiting for memory and retrying"
+                    );
+                    let mut recovered = None;
+                    for attempt in 1..=6 {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        let available_mb = available_memory_mb();
+                        tracing::info!(attempt, available_mb, "retrying LLM load");
+                        if let Ok(engine) =
+                            llm::LlmEngine::load(Path::new(&llm_gguf_path), 0, llm_n_ctx)
+                        {
+                            recovered = Some(engine);
+                            break;
+                        }
+                    }
+                    match recovered {
+                        Some(engine) => {
+                            tracing::warn!(
+                                "LLM recovered on the CPU after waiting. Replies will be slow \
+                                 until the next restart with a clear pool."
+                            );
+                            engine
+                        }
+                        None => {
+                            tracing::error!(
+                                "failed to load the LLM model after repeated attempts — check \
+                                 what is holding memory: ps -eo pid,rss,cmd --sort=-rss | head"
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the LLM model");
+            std::process::exit(1);
+        }
+    };
+    // Wrapped in a `ChatEngine` so a turn can be routed to OpenRouter
+    // instead without unloading the local model — switching backends in
+    // /config is immediate and reversible, unlike changing model *paths*.
+    let llm_engine = Arc::new(llm::ChatEngine::new(Arc::new(llm_engine)));
+    tracing::info!("LLM model loaded");
 
     let (voices, voice_styles) = discover_voices(&settings.models.tts_model_dir);
     tracing::info!(count = voices.len(), "discovered voice styles");
@@ -1168,6 +1464,10 @@ async fn run_web_server(
         .route(
             "/api/system/restart",
             axum::routing::post(routes::system::restart_server),
+        )
+        .route(
+            "/api/documents/extract",
+            post(routes::system::start_extraction),
         )
         .route("/api/mcu/ports", get(routes::mcu::list_ports))
         .route("/api/mcu/test", post(routes::mcu::test_movement))

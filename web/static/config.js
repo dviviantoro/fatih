@@ -7,6 +7,7 @@
   const llmSelect = document.getElementById('llm_model_path');
   const embeddingSelect = document.getElementById('embedding_model_path');
   const asrSelect = document.getElementById('asr_model_path');
+  const extractionSelect = document.getElementById('extraction_llm_model_path');
   const backendSelect = document.getElementById('llm_backend');
   const openrouterFields = document.getElementById('openrouter-fields');
   const apiKeyInput = document.getElementById('openrouter_api_key');
@@ -98,6 +99,7 @@
     llm_n_ctx: document.getElementById('llm_n_ctx'),
     memory_budget_percent: document.getElementById('memory_budget_percent'),
     rag_idle_unload_seconds: document.getElementById('rag_idle_unload_seconds'),
+    deep_extraction_enabled: document.getElementById('deep_extraction_enabled'),
     tts_steps: document.getElementById('tts_steps'),
     tts_first_chunk_steps: document.getElementById('tts_first_chunk_steps'),
     tts_speed: document.getElementById('tts_speed'),
@@ -682,7 +684,7 @@
     llm_n_ctx: 0,
   };
 
-  async function loadModels(selectedLlm, selectedEmbedding, selectedAsr) {
+  async function loadModels(selectedLlm, selectedEmbedding, selectedAsr, selectedExtraction) {
     const res = await fetch('/api/models');
     if (!res.ok) return;
     const models = await res.json();
@@ -690,6 +692,10 @@
     fillModelSelect(llmSelect, models.llm, selectedLlm);
     fillModelSelect(embeddingSelect, models.embedding, selectedEmbedding);
     fillModelSelect(asrSelect, models.asr || [], selectedAsr);
+    // Same GGUF list as the chat model — the extraction pass runs alone, so
+    // anything in the directory is a candidate regardless of whether it would
+    // fit alongside the conversational stack.
+    fillModelSelect(extractionSelect, models.llm, selectedExtraction);
     renderMemory();
   }
 
@@ -1052,6 +1058,9 @@
     fields.asr_temperature.value = cfg.asr_temperature;
     fields.memory_budget_percent.value = String(cfg.memory_budget_percent);
     fields.rag_idle_unload_seconds.value = String(cfg.rag_idle_unload_seconds);
+    fields.deep_extraction_enabled.value = String(cfg.deep_extraction_enabled);
+    document.getElementById('last-extraction-report').textContent =
+      cfg.last_extraction_report ? `Last pass: ${cfg.last_extraction_report}.` : '';
     fields.llm_top_p.value = cfg.llm_top_p;
     fields.llm_max_tokens.value = cfg.llm_max_tokens;
     fields.llm_voice_max_tokens.value = cfg.llm_voice_max_tokens;
@@ -1077,7 +1086,12 @@
     loadedRestartOnly.embedding_model_path = cfg.embedding_model_path || '';
     loadedRestartOnly.asr_model_path = cfg.asr_model_path || '';
     loadedRestartOnly.llm_n_ctx = cfg.llm_n_ctx;
-    await loadModels(cfg.llm_model_path, cfg.embedding_model_path, cfg.asr_model_path);
+    await loadModels(
+      cfg.llm_model_path,
+      cfg.embedding_model_path,
+      cfg.asr_model_path,
+      cfg.extraction_llm_model_path,
+    );
     loading = false;
     markClean();
   }
@@ -1281,6 +1295,8 @@
       asr_temperature: Number(fields.asr_temperature.value),
       memory_budget_percent: Number(fields.memory_budget_percent.value),
       rag_idle_unload_seconds: Number(fields.rag_idle_unload_seconds.value),
+      deep_extraction_enabled: fields.deep_extraction_enabled.value === 'true',
+      extraction_llm_model_path: extractionSelect.value,
       backchannel_enabled: backchannelSelect.value === 'true',
       vocabulary_hints: fields.vocabulary_hints.value,
       wake_phrase: fields.wake_phrase.value,

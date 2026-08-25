@@ -495,6 +495,40 @@ async fn run_ingestion(
         "starting document ingestion"
     );
 
+    // Phase 1 only: chunk + embed, no LLM. The document becomes searchable
+    // immediately; summaries/topics/entities are filled in later by
+    // `extract_pending_metadata` running with a much larger model and nothing
+    // else resident. See migration 0026.
+    if config.deep_extraction_enabled {
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let embedding = embedder.embed(chunk.clone()).await?;
+            db.insert_chunk(document_id, idx as i64, chunk, "", &[], &[], &embedding)
+                .await?;
+        }
+        // A placeholder summary keeps the router's document-level match
+        // working (it embeds *something* rather than an empty string) until
+        // the real one lands.
+        let placeholder: String = raw_text.chars().take(400).collect();
+        let doc_embedding = embedder.embed(placeholder.clone()).await?;
+        db.finalize_document(
+            document_id,
+            &placeholder,
+            &[],
+            &[],
+            &language,
+            &doc_embedding,
+            chunks.len() as i64,
+        )
+        .await?;
+        db.set_awaiting_extraction(document_id, true).await?;
+        tracing::info!(
+            document_id,
+            chunks = chunks.len(),
+            "phase 1 complete: chunks embedded and searchable, metadata deferred to deep extraction"
+        );
+        return Ok(());
+    }
+
     let mut chunk_summaries = Vec::with_capacity(chunks.len());
     let mut all_keywords: Vec<String> = Vec::new();
     for (idx, chunk) in chunks.iter().enumerate() {
@@ -542,6 +576,80 @@ async fn run_ingestion(
     )
     .await?;
 
+    Ok(())
+}
+
+/// Phase 2: fill in LLM-produced metadata for one document whose chunks were
+/// already embedded by phase 1.
+///
+/// Split out so it can run in a process that has *nothing else loaded* — no
+/// TTS, no whisper, no wake word, and a far bigger LLM in their place. The
+/// chunk text and embeddings are left alone; only summary/topics/entities and
+/// the document-level rollup are rewritten.
+pub async fn extract_pending_metadata(
+    db: &Db,
+    llm: &Arc<ChatEngine>,
+    embedder: &Arc<SharedEmbeddingEngine>,
+    document_id: &str,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(), RagError> {
+    let config = db.get_config().await?;
+    let extraction_prompt = config.extraction_prompt.clone();
+    let backend = Backend::from_config(
+        &config.llm_backend,
+        &config.openrouter_api_key,
+        &config.openrouter_model,
+    );
+
+    let chunks = db.list_chunk_texts(document_id).await?;
+    let total = chunks.len();
+    let mut chunk_summaries = Vec::with_capacity(total);
+    let mut all_keywords: Vec<String> = Vec::new();
+
+    for (done, (chunk_id, text)) in chunks.into_iter().enumerate() {
+        let extraction =
+            ingest::extract_chunk_metadata(llm, &backend, &text, Some(&extraction_prompt)).await;
+        db.update_chunk_metadata(
+            &chunk_id,
+            &extraction.summary,
+            &extraction.topics,
+            &extraction.entities,
+        )
+        .await?;
+        for kw in extraction.keywords {
+            if !all_keywords.contains(&kw) {
+                all_keywords.push(kw);
+            }
+        }
+        chunk_summaries.push(if extraction.summary.is_empty() {
+            text.chars().take(200).collect()
+        } else {
+            extraction.summary
+        });
+        progress(done + 1, total);
+    }
+
+    let doc_extraction = ingest::extract_document_metadata(llm, &backend, &chunk_summaries).await;
+    for kw in doc_extraction.keywords {
+        if !all_keywords.contains(&kw) {
+            all_keywords.push(kw);
+        }
+    }
+
+    // The document-level embedding is re-made here because its *input*
+    // changed: phase 1 embedded a raw-text placeholder, and this replaces it
+    // with the real summary the router should be matching against.
+    let doc_embedding = embedder.embed(doc_extraction.summary.clone()).await?;
+    db.finalize_document_metadata(
+        document_id,
+        &doc_extraction.summary,
+        &doc_extraction.topics,
+        &all_keywords,
+        &doc_embedding,
+        total as i64,
+    )
+    .await?;
+    db.set_awaiting_extraction(document_id, false).await?;
     Ok(())
 }
 
