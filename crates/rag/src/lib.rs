@@ -208,7 +208,7 @@ pub async fn load_index(db: &Db) -> Result<RetrievalIndex, RagError> {
             embedding: d.embedding,
         })
         .collect();
-    let chunks = db
+    let chunks: Vec<ChunkRecord> = db
         .list_all_chunks_with_embeddings()
         .await?
         .into_iter()
@@ -217,9 +217,27 @@ pub async fn load_index(db: &Db) -> Result<RetrievalIndex, RagError> {
             document_id: c.document_id,
             text: c.text,
             embedding: c.embedding,
+            summary: c.summary,
+            terms: c.terms,
+            metadata_embedding: c.metadata_embedding,
         })
         .collect();
-    Ok(RetrievalIndex::new(documents, chunks))
+    // Plain blobs — no model touched here, which is what keeps the embedding
+    // engine lazy-loaded and idle-unloadable.
+    let term_vectors = db
+        .list_term_vectors()
+        .await?
+        .into_iter()
+        .map(|t| (t.term, t.embedding))
+        .collect();
+    let index = RetrievalIndex::with_terms(documents, chunks, term_vectors);
+    tracing::info!(
+        documents = index.document_count(),
+        chunks = index.chunk_count(),
+        terms = index.term_count(),
+        "retrieval index loaded"
+    );
+    Ok(index)
 }
 
 /// One retrieved chunk actually injected into the prompt, plus its
@@ -230,6 +248,9 @@ pub async fn load_index(db: &Db) -> Result<RetrievalIndex, RagError> {
 pub struct RagSource {
     pub chunk_id: String,
     pub document_id: String,
+    /// LLM-written summary of this chunk, for the `summary`/`both` context
+    /// modes. Empty when metadata has not been extracted.
+    pub summary: String,
     pub document_title: String,
     pub similarity_score: f32,
     pub text: String,
@@ -295,7 +316,31 @@ impl RagContext {
     /// token budget can pass a smaller `max_chunks` to drop the
     /// least-relevant chunks first, rather than needing the whole block or
     /// nothing — see `api::routes::chat::build_chat_messages`.
+    /// What to paste per chunk, given `/config`'s `rag_context_mode`.
+    ///
+    /// `summary` is ~4.3x less prefill (~256 chars against ~1092), which is
+    /// the only real end-to-end speed available in retrieval — but the model
+    /// then never sees the source text, so it cannot quote a figure the
+    /// summary omitted, and an extraction error becomes an answer error with
+    /// no trace. Falls back to the text whenever a summary is missing, so a
+    /// partially-extracted corpus degrades instead of emitting empty context.
+    fn rendered<'a>(source: &'a RagSource, mode: &str) -> std::borrow::Cow<'a, str> {
+        match mode {
+            "summary" if !source.summary.trim().is_empty() => {
+                std::borrow::Cow::Borrowed(source.summary.as_str())
+            }
+            "both" if !source.summary.trim().is_empty() => {
+                std::borrow::Cow::Owned(format!("{}\n{}", source.summary, source.text))
+            }
+            _ => std::borrow::Cow::Borrowed(source.text.as_str()),
+        }
+    }
+
     pub fn render_context_block(&self, max_chunks: usize) -> Option<String> {
+        self.render_context_block_mode(max_chunks, "text")
+    }
+
+    pub fn render_context_block_mode(&self, max_chunks: usize, mode: &str) -> Option<String> {
         if max_chunks == 0 || self.sources.is_empty() {
             return None;
         }
@@ -305,7 +350,8 @@ impl RagContext {
         let mut remaining = CONTEXT_CHAR_BUDGET.saturating_sub(RAG_CONTEXT_HEADER.chars().count());
         let mut included = 0usize;
         for source in self.sources.iter().take(max_chunks) {
-            let cost = source.text.chars().count() + SEPARATOR.chars().count();
+            let rendered = Self::rendered(source, mode);
+            let cost = rendered.chars().count() + SEPARATOR.chars().count();
             // Drop a whole chunk rather than truncating it. A chunk cut
             // mid-sentence ends mid-fact, and the model will confidently
             // complete it — worse than the chunk simply being absent.
@@ -313,7 +359,7 @@ impl RagContext {
                 break;
             }
             block.push_str(SEPARATOR);
-            block.push_str(&source.text);
+            block.push_str(&rendered);
             block.push('\n');
             remaining -= cost;
             included += 1;
@@ -322,8 +368,9 @@ impl RagContext {
             // Every candidate was individually over budget: keep the most
             // relevant one, truncated, rather than returning no evidence.
             let first = &self.sources[0];
+            let rendered = Self::rendered(first, mode);
             block.push_str(SEPARATOR);
-            block.push_str(truncate_on_word_boundary(&first.text, remaining));
+            block.push_str(truncate_on_word_boundary(&rendered, remaining));
             block.push('\n');
         }
         Some(block)
@@ -383,16 +430,112 @@ pub fn build_context_from_embedding(
     top_k: usize,
     query_embedding: &[f32],
 ) -> RagContext {
+    build_context_tuned(
+        index,
+        threshold,
+        top_k,
+        query_embedding,
+        &RetrievalTuning::default(),
+    )
+}
+
+/// Knobs for the metadata-enriched path, read from `/config` per turn.
+///
+/// [`RetrievalTuning::default()`] is exactly the pre-0027 behaviour — no term
+/// filtering, no metadata blending — so every new stage can be switched off
+/// independently and the result compared against the old path honestly.
+#[derive(Debug, Clone)]
+pub struct RetrievalTuning {
+    pub metadata_weight: f32,
+    pub min_candidates: usize,
+    pub term_match_threshold: f32,
+    pub term_match_top_n: usize,
+}
+
+impl Default for RetrievalTuning {
+    fn default() -> Self {
+        Self {
+            metadata_weight: 0.0,
+            // Unreachable, so the filter never restricts.
+            min_candidates: usize::MAX,
+            term_match_threshold: 1.0,
+            term_match_top_n: 0,
+        }
+    }
+}
+
+impl RetrievalTuning {
+    pub fn from_config(config: &db::AppConfig) -> Self {
+        Self {
+            metadata_weight: config.rag_metadata_weight as f32,
+            min_candidates: config.rag_min_candidates.max(1) as usize,
+            term_match_threshold: config.rag_term_match_threshold as f32,
+            term_match_top_n: config.rag_term_match_top_n.max(0) as usize,
+        }
+    }
+}
+
+/// The index half of retrieval: route, then optionally narrow by metadata,
+/// then vector search. Pure CPU over in-memory vectors.
+pub fn build_context_tuned(
+    index: &RetrievalIndex,
+    threshold: f32,
+    top_k: usize,
+    query_embedding: &[f32],
+    tuning: &RetrievalTuning,
+) -> RagContext {
     if index.document_count() == 0 {
         return RagContext::default();
     }
 
+    // Stage 0, unchanged and deliberately first: if no document looks
+    // relevant, there is no retrieval at all and the model answers from
+    // general knowledge. This is what keeps "halo, apa kabar?" out of the
+    // knowledge base — small talk never reaches the stages below, and running
+    // term matching ahead of this gate would break that by letting a greeting
+    // weakly match some stored term.
     let matched_docs = index.route(query_embedding, threshold);
     if matched_docs.is_empty() {
         return RagContext::default();
     }
 
-    let retrieved = index.retrieve(&matched_docs, query_embedding, top_k);
+    // Stage 1 + 2: which of the corpus's own terms is this question about,
+    // and which chunks hold them.
+    let mut restrict: Option<Vec<String>> = None;
+    if tuning.term_match_top_n > 0 {
+        let matched = index.match_terms(
+            query_embedding,
+            tuning.term_match_threshold,
+            tuning.term_match_top_n,
+        );
+        let candidates = index.candidates_for_terms(&matched_docs, &matched);
+        if candidates.len() >= tuning.min_candidates {
+            tracing::debug!(
+                matched_terms = matched.len(),
+                candidates = candidates.len(),
+                "rag metadata filter applied"
+            );
+            restrict = Some(candidates.into_iter().map(|(id, _)| id).collect());
+        } else {
+            // Too thin to trust — fall back to searching everything, so this
+            // can never retrieve less than the pre-0027 path.
+            tracing::debug!(
+                matched_terms = matched.len(),
+                candidates = candidates.len(),
+                min = tuning.min_candidates,
+                "rag metadata filter too thin; searching all chunks"
+            );
+        }
+    }
+
+    // Stage 3.
+    let retrieved = index.retrieve_filtered(
+        &matched_docs,
+        query_embedding,
+        top_k,
+        restrict.as_deref(),
+        tuning.metadata_weight,
+    );
     if retrieved.is_empty() {
         return RagContext::default();
     }
@@ -402,6 +545,7 @@ pub fn build_context_from_embedding(
         .map(|(chunk, score)| RagSource {
             chunk_id: chunk.id.clone(),
             document_id: chunk.document_id.clone(),
+            summary: chunk.summary.clone(),
             document_title: index
                 .document_title(&chunk.document_id)
                 .unwrap_or("untitled")
@@ -412,6 +556,94 @@ pub fn build_context_from_embedding(
         .collect();
 
     RagContext { sources }
+}
+
+/// The text whose embedding becomes a chunk's metadata vector.
+///
+/// Summary first, then topics, then entity names — roughly 128 tokens, well
+/// inside the embedder's 512-token window. It has to be a *separate* vector
+/// rather than appended to the chunk text, because the text alone already
+/// runs ~455 tokens and appending would truncate it.
+pub fn metadata_text(summary: &str, topics: &[String], entities: &[db::DocumentChunkEntity]) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if !summary.trim().is_empty() {
+        parts.push(summary.trim());
+    }
+    let topic_line = topics.join(", ");
+    if !topic_line.trim().is_empty() {
+        parts.push(topic_line.as_str());
+    }
+    let entity_line = entities
+        .iter()
+        .map(|e| e.text.as_str())
+        .filter(|t| !t.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !entity_line.trim().is_empty() {
+        parts.push(entity_line.as_str());
+    }
+    parts.join("\n")
+}
+
+/// Embeds and stores a chunk's metadata vector, plus any topic/entity terms
+/// the corpus has not seen before.
+///
+/// Terms are embedded here — at ingest, where the embedding model is already
+/// resident — rather than at startup, which would force the lazily-loaded,
+/// idle-unloaded embedder to be present on boot.
+///
+/// Best-effort: a failure leaves the chunk with its text vector only, which
+/// still retrieves. Losing a summary is not worth failing an upload over.
+async fn store_chunk_metadata(
+    db: &Db,
+    embedder: &Arc<SharedEmbeddingEngine>,
+    chunk_id: &str,
+    summary: &str,
+    topics: &[String],
+    entities: &[db::DocumentChunkEntity],
+    known_terms: &mut std::collections::HashSet<String>,
+) {
+    let meta = metadata_text(summary, topics, entities);
+    if !meta.trim().is_empty() {
+        match embedder.embed(meta).await {
+            Ok(v) => {
+                if let Err(e) = db.set_chunk_metadata_embedding(chunk_id, &v).await {
+                    tracing::warn!(chunk_id, error = %e, "could not store chunk metadata embedding");
+                }
+            }
+            Err(e) => tracing::warn!(chunk_id, error = %e, "metadata embedding failed"),
+        }
+    }
+
+    // Only genuinely new vocabulary costs an embedding.
+    let mut fresh: Vec<String> = Vec::new();
+    for raw in topics
+        .iter()
+        .map(|t| t.as_str())
+        .chain(entities.iter().map(|e| e.text.as_str()))
+    {
+        let term = db::normalize_term(raw);
+        if term.is_empty() || !known_terms.insert(term.clone()) {
+            continue;
+        }
+        fresh.push(term);
+    }
+    if fresh.is_empty() {
+        return;
+    }
+    match embedder.embed_batch(fresh.clone()).await {
+        Ok(vectors) => {
+            let rows = fresh
+                .into_iter()
+                .zip(vectors)
+                .map(|(term, embedding)| db::TermVector { term, embedding })
+                .collect();
+            if let Err(e) = db.insert_terms(rows).await {
+                tracing::warn!(error = %e, "could not store term vectors");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "term embedding failed"),
+    }
 }
 
 /// Runs the full ingestion pipeline (architecture.md §6.1) for one uploaded
@@ -531,20 +763,33 @@ async fn run_ingestion(
 
     let mut chunk_summaries = Vec::with_capacity(chunks.len());
     let mut all_keywords: Vec<String> = Vec::new();
+    let mut known_terms = db.existing_term_set().await.unwrap_or_default();
     for (idx, chunk) in chunks.iter().enumerate() {
         let extraction =
-            ingest::extract_chunk_metadata(llm, &backend, chunk, Some(&extraction_prompt)).await;
+            ingest::extract_chunk_metadata(llm, &backend, chunk, Some(&extraction_prompt), &language)
+                .await;
         let embedding = embedder.embed(chunk.clone()).await?;
-        db.insert_chunk(
-            document_id,
-            idx as i64,
-            chunk,
+        let chunk_id = db
+            .insert_chunk(
+                document_id,
+                idx as i64,
+                chunk,
+                &extraction.summary,
+                &extraction.topics,
+                &extraction.entities,
+                &embedding,
+            )
+            .await?;
+        store_chunk_metadata(
+            db,
+            embedder,
+            &chunk_id,
             &extraction.summary,
             &extraction.topics,
             &extraction.entities,
-            &embedding,
+            &mut known_terms,
         )
-        .await?;
+        .await;
         for kw in extraction.keywords {
             if !all_keywords.contains(&kw) {
                 all_keywords.push(kw);
@@ -557,7 +802,7 @@ async fn run_ingestion(
         });
     }
 
-    let doc_extraction = ingest::extract_document_metadata(llm, &backend, &chunk_summaries).await;
+    let doc_extraction = ingest::extract_document_metadata(llm, &backend, &chunk_summaries, &language).await;
     for kw in doc_extraction.keywords {
         if !all_keywords.contains(&kw) {
             all_keywords.push(kw);
@@ -601,14 +846,24 @@ pub async fn extract_pending_metadata(
         &config.openrouter_model,
     );
 
+    // Phase 2 has no raw text to run whatlang over, so it uses the language
+    // phase 1 already detected and stored.
+    let language = db
+        .document_language(document_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "unknown".to_string());
     let chunks = db.list_chunk_texts(document_id).await?;
     let total = chunks.len();
     let mut chunk_summaries = Vec::with_capacity(total);
     let mut all_keywords: Vec<String> = Vec::new();
 
+    let mut known_terms = db.existing_term_set().await.unwrap_or_default();
     for (done, (chunk_id, text)) in chunks.into_iter().enumerate() {
         let extraction =
-            ingest::extract_chunk_metadata(llm, &backend, &text, Some(&extraction_prompt)).await;
+            ingest::extract_chunk_metadata(llm, &backend, &text, Some(&extraction_prompt), &language)
+                .await;
         db.update_chunk_metadata(
             &chunk_id,
             &extraction.summary,
@@ -616,6 +871,16 @@ pub async fn extract_pending_metadata(
             &extraction.entities,
         )
         .await?;
+        store_chunk_metadata(
+            db,
+            embedder,
+            &chunk_id,
+            &extraction.summary,
+            &extraction.topics,
+            &extraction.entities,
+            &mut known_terms,
+        )
+        .await;
         for kw in extraction.keywords {
             if !all_keywords.contains(&kw) {
                 all_keywords.push(kw);
@@ -629,7 +894,7 @@ pub async fn extract_pending_metadata(
         progress(done + 1, total);
     }
 
-    let doc_extraction = ingest::extract_document_metadata(llm, &backend, &chunk_summaries).await;
+    let doc_extraction = ingest::extract_document_metadata(llm, &backend, &chunk_summaries, &language).await;
     for kw in doc_extraction.keywords {
         if !all_keywords.contains(&kw) {
             all_keywords.push(kw);
@@ -651,6 +916,75 @@ pub async fn extract_pending_metadata(
     .await?;
     db.set_awaiting_extraction(document_id, false).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod context_mode_tests {
+    use super::*;
+
+    fn source(text: &str, summary: &str) -> RagSource {
+        RagSource {
+            chunk_id: "c1".into(),
+            document_id: "d1".into(),
+            summary: summary.into(),
+            document_title: "doc".into(),
+            similarity_score: 1.0,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn text_mode_emits_the_chunk_verbatim() {
+        let ctx = RagContext { sources: vec![source("full body", "a summary")] };
+        let block = ctx.render_context_block_mode(1, "text").unwrap();
+        assert!(block.contains("full body"));
+        assert!(!block.contains("a summary"));
+    }
+
+    #[test]
+    fn summary_mode_emits_only_the_summary() {
+        let ctx = RagContext { sources: vec![source("full body", "a summary")] };
+        let block = ctx.render_context_block_mode(1, "summary").unwrap();
+        assert!(block.contains("a summary"));
+        assert!(!block.contains("full body"));
+    }
+
+    #[test]
+    fn both_mode_emits_summary_then_text() {
+        let ctx = RagContext { sources: vec![source("full body", "a summary")] };
+        let block = ctx.render_context_block_mode(1, "both").unwrap();
+        let s = block.find("a summary").expect("summary present");
+        let t = block.find("full body").expect("text present");
+        assert!(s < t, "summary should lead");
+    }
+
+    /// A chunk whose metadata was never extracted has an empty summary.
+    /// Emitting nothing for it would hand the model an empty evidence block,
+    /// so every mode falls back to the text.
+    #[test]
+    fn missing_summary_falls_back_to_text_in_every_mode() {
+        let ctx = RagContext { sources: vec![source("full body", "   ")] };
+        for mode in ["summary", "both", "text"] {
+            let block = ctx.render_context_block_mode(1, mode).unwrap();
+            assert!(block.contains("full body"), "mode {mode} lost the text");
+        }
+    }
+
+    #[test]
+    fn metadata_text_joins_summary_topics_and_entities() {
+        let ents = vec![db::DocumentChunkEntity { text: "Tazakka".into(), label: "ORG".into() }];
+        let out = metadata_text("Ringkasan.", &["Pendidikan".to_string()], &ents);
+        assert!(out.contains("Ringkasan."));
+        assert!(out.contains("Pendidikan"));
+        assert!(out.contains("Tazakka"));
+        // Labels are not embedded — "ORG" is schema, not content.
+        assert!(!out.contains("ORG"));
+    }
+
+    #[test]
+    fn metadata_text_is_empty_when_nothing_was_extracted() {
+        assert!(metadata_text("  ", &[], &[]).trim().is_empty());
+    }
 }
 
 #[cfg(test)]

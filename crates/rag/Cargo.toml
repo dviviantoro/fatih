@@ -20,3 +20,7 @@ whatlang = "0.18"
 [[bin]]
 name = "rag-embed-console-test"
 path = "src/bin/embed_console_test.rs"
+
+[[bin]]
+name = "rag-retrieval-eval"
+path = "src/bin/retrieval_eval.rs"

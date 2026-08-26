@@ -85,7 +85,9 @@ pub(crate) async fn build_chat_messages(
         let mut candidate = Vec::with_capacity(history_messages.len() + 3);
         candidate.push(system.clone());
         candidate.extend(history_messages.iter().cloned());
-        if let Some(block) = rag_context.render_context_block(rag_chunk_budget) {
+        if let Some(block) =
+            rag_context.render_context_block_mode(rag_chunk_budget, &config.rag_context_mode)
+        {
             candidate.push(ChatMessage {
                 role: "system".to_string(),
                 content: block,
@@ -171,11 +173,12 @@ pub(crate) async fn route_and_retrieve(
         return rag::RagContext::default();
     };
     let index = state.rag_index.read().await;
-    rag::build_context_from_embedding(
+    rag::build_context_tuned(
         &index,
         config.rag_document_similarity_threshold as f32,
         config.rag_chunk_top_k as usize,
         &query_embedding,
+        &rag::RetrievalTuning::from_config(config),
     )
 }
 

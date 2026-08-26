@@ -49,6 +49,13 @@ fn migrations() -> Migrations<'static> {
             "../migrations/0025_memory_ceiling_semantics.sql"
         )),
         M::up(include_str!("../migrations/0026_deep_extraction.sql")),
+        M::up(include_str!("../migrations/0027_metadata_rag.sql")),
+        M::up(include_str!(
+            "../migrations/0028_unfreeze_extraction_prompt.sql"
+        )),
+        M::up(include_str!(
+            "../migrations/0029_rag_defaults_off_until_measured.sql"
+        )),
     ])
 }
 
@@ -328,6 +335,19 @@ impl Db {
                 ) as i64,
                 // Floor of 50%: below that the tab would call almost every
                 // real configuration over budget and stop being usable.
+                rag_metadata_weight: clamped(map.remove("rag_metadata_weight"), 0.0, 0.0, 1.0),
+                rag_context_mode: match map.remove("rag_context_mode").as_deref() {
+                    Some("summary") => "summary".to_string(),
+                    Some("both") => "both".to_string(),
+                    // Anything unrecognized falls back to the pre-0027
+                    // behaviour rather than a mode nothing implements.
+                    _ => "text".to_string(),
+                },
+                rag_min_candidates: clamped(map.remove("rag_min_candidates"), 3, 1, 1000),
+                rag_term_match_threshold: clamped(
+                    map.remove("rag_term_match_threshold"), 0.45, 0.0, 1.0,
+                ),
+                rag_term_match_top_n: clamped(map.remove("rag_term_match_top_n"), 0, 0, 128),
                 extraction_llm_model_path: map
                     .remove("extraction_llm_model_path")
                     .unwrap_or_default(),
@@ -589,6 +609,21 @@ impl Db {
             }
             if let Some(v) = &update.extraction_llm_model_path {
                 set_config_value(&tx, "extraction_llm_model_path", v)?;
+            }
+            if let Some(v) = update.rag_metadata_weight {
+                set_config_value(&tx, "rag_metadata_weight", &v.to_string())?;
+            }
+            if let Some(v) = &update.rag_context_mode {
+                set_config_value(&tx, "rag_context_mode", v)?;
+            }
+            if let Some(v) = update.rag_min_candidates {
+                set_config_value(&tx, "rag_min_candidates", &v.to_string())?;
+            }
+            if let Some(v) = update.rag_term_match_threshold {
+                set_config_value(&tx, "rag_term_match_threshold", &v.to_string())?;
+            }
+            if let Some(v) = update.rag_term_match_top_n {
+                set_config_value(&tx, "rag_term_match_top_n", &v.to_string())?;
             }
             if let Some(v) = update.deep_extraction_enabled {
                 set_config_value(&tx, "deep_extraction_enabled", if v { "1" } else { "0" })?;
@@ -1093,6 +1128,124 @@ impl Db {
         Ok(id)
     }
 
+    /// The language phase 1 detected for a document, for phase 2 (which has
+    /// no raw text of its own to run detection over).
+    pub async fn document_language(&self, id: &str) -> Result<Option<String>, DbError> {
+        let id = id.to_string();
+        with_conn(self.conn.clone(), move |conn| {
+            let v: Option<String> = conn
+                .query_row("SELECT language FROM documents WHERE id = ?1", [&id], |r| r.get(0))
+                .optional()?;
+            Ok(v)
+        })
+        .await
+    }
+
+    /// Terms already embedded, so ingestion only pays for genuinely new
+    /// vocabulary. Returns the normalized term strings.
+    pub async fn existing_term_set(&self) -> Result<std::collections::HashSet<String>, DbError> {
+        with_conn(self.conn.clone(), |conn| {
+            let mut stmt = conn.prepare("SELECT term FROM rag_terms")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Every term vector, for the metadata filter's first stage.
+    ///
+    /// Read as plain blobs — no model involved — which is what lets the
+    /// embedding engine stay lazy-loaded and idle-unloaded.
+    pub async fn list_term_vectors(&self) -> Result<Vec<TermVector>, DbError> {
+        with_conn(self.conn.clone(), |conn| {
+            let mut stmt = conn.prepare("SELECT term, embedding FROM rag_terms")?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let blob: Vec<u8> = r.get(1)?;
+                    Ok(TermVector {
+                        term: r.get(0)?,
+                        embedding: blob_to_f32_vec(&blob),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Inserts term vectors, ignoring any that already exist.
+    pub async fn insert_terms(&self, terms: Vec<TermVector>) -> Result<(), DbError> {
+        if terms.is_empty() {
+            return Ok(());
+        }
+        with_conn(self.conn.clone(), move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            for t in &terms {
+                tx.execute(
+                    "INSERT OR IGNORE INTO rag_terms (term, embedding) VALUES (?1, ?2)",
+                    rusqlite::params![t.term, f32_slice_to_blob(&t.embedding)],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Drops term vectors no longer referenced by any chunk.
+    ///
+    /// Without this the filter keeps matching questions against vocabulary
+    /// from deleted documents, quietly steering retrieval toward content that
+    /// no longer exists. Runs on the same events that rebuild the vector
+    /// index (ingest, re-ingest, delete). Returns how many were removed.
+    pub async fn prune_orphan_terms(&self) -> Result<usize, DbError> {
+        let live: std::collections::HashSet<String> = self
+            .list_all_chunks_with_embeddings()
+            .await?
+            .into_iter()
+            .flat_map(|c| c.terms)
+            .collect();
+        with_conn(self.conn.clone(), move |conn| {
+            let mut stmt = conn.prepare("SELECT term FROM rag_terms")?;
+            let stored = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            let mut removed = 0usize;
+            let tx = conn.unchecked_transaction()?;
+            for term in stored {
+                if !live.contains(&term) {
+                    tx.execute("DELETE FROM rag_terms WHERE term = ?1", [&term])?;
+                    removed += 1;
+                }
+            }
+            tx.commit()?;
+            Ok(removed)
+        })
+        .await
+    }
+
+    /// Stores a chunk's metadata vector, leaving its text and text vector
+    /// alone.
+    pub async fn set_chunk_metadata_embedding(
+        &self,
+        chunk_id: &str,
+        embedding: &[f32],
+    ) -> Result<(), DbError> {
+        let chunk_id = chunk_id.to_string();
+        let blob = f32_slice_to_blob(embedding);
+        with_conn(self.conn.clone(), move |conn| {
+            conn.execute(
+                "UPDATE document_chunks SET metadata_embedding = ?2 WHERE id = ?1",
+                rusqlite::params![chunk_id, blob],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Marks a document as having finished phase 1 (chunks + embeddings) but
     /// still needing phase 2 (LLM summaries/topics/entities).
     pub async fn set_awaiting_extraction(&self, id: &str, awaiting: bool) -> Result<(), DbError> {
@@ -1202,15 +1355,50 @@ impl Db {
     /// retrieval index at startup.
     pub async fn list_all_chunks_with_embeddings(&self) -> Result<Vec<EmbeddedChunk>, DbError> {
         with_conn(self.conn.clone(), |conn| {
-            let mut stmt =
-                conn.prepare("SELECT id, document_id, text, embedding FROM document_chunks")?;
+            let mut stmt = conn.prepare(
+                "SELECT id, document_id, text, embedding, summary, topics, entities,
+                        metadata_embedding
+                 FROM document_chunks",
+            )?;
             let rows = stmt.query_map([], |row| {
                 let embedding_blob: Vec<u8> = row.get(3)?;
+                let topics_json: Option<String> = row.get(5)?;
+                let entities_json: Option<String> = row.get(6)?;
+                let meta_blob: Option<Vec<u8>> = row.get(7)?;
+
+                // The posting list is derived here rather than stored: the
+                // chunk row already carries the topics/entities JSON, so
+                // deriving keeps one source of truth for term membership and
+                // means a re-extraction cannot leave a stale mapping behind.
+                let mut terms: Vec<String> = Vec::new();
+                if let Some(json) = &topics_json {
+                    if let Ok(list) = serde_json::from_str::<Vec<String>>(json) {
+                        terms.extend(list.iter().map(|t| normalize_term(t)));
+                    }
+                }
+                if let Some(json) = &entities_json {
+                    if let Ok(list) = serde_json::from_str::<Vec<DocumentChunkEntity>>(json) {
+                        terms.extend(list.iter().map(|e| normalize_term(&e.text)));
+                    }
+                }
+                terms.retain(|t| !t.is_empty());
+                terms.sort();
+                terms.dedup();
+
                 Ok(EmbeddedChunk {
                     id: row.get(0)?,
                     document_id: row.get(1)?,
                     text: row.get(2)?,
                     embedding: blob_to_f32_vec(&embedding_blob),
+                    summary: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    terms,
+                    // An all-zero or empty blob means "not extracted yet";
+                    // treat it as absent rather than as a zero vector, which
+                    // would score 0.0 against everything and silently drag
+                    // every blended score down.
+                    metadata_embedding: meta_blob
+                        .map(|b| blob_to_f32_vec(&b))
+                        .filter(|v| !v.is_empty()),
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)

@@ -254,6 +254,35 @@ pub struct AppConfig {
     /// only has to be resident for the length of the batch. Empty = reuse the
     /// chat model, making the feature a no-op rather than an error.
     pub extraction_llm_model_path: String,
+    /// Blend between a chunk's text vector and its metadata vector during
+    /// retrieval: `(1-w)*cos(q, text) + w*cos(q, metadata)`.
+    ///
+    /// `0.0` reproduces pre-0027 behaviour exactly (text only), which is what
+    /// makes measuring the change honest. `1.0` is metadata-only. Chunks with
+    /// no metadata vector always score on text alone regardless.
+    pub rag_metadata_weight: f64,
+    /// What is pasted into the prompt for each retrieved chunk: `"text"`
+    /// (the chunk verbatim, ~1092 chars), `"summary"` (~256 chars), or
+    /// `"both"`.
+    ///
+    /// The only place in retrieval where real end-to-end time is available —
+    /// roughly 460 tokens, ~360ms of prefill, per chunk. It trades against
+    /// the model's ability to quote exact figures, since on `"summary"` it
+    /// never sees the source text.
+    pub rag_context_mode: String,
+    /// Below this many term-matched chunks, the metadata filter is discarded
+    /// and the vector search runs over every chunk instead.
+    ///
+    /// The guarantee that makes the filter safe: an unusually phrased
+    /// question falls through to exactly the pre-0027 search rather than
+    /// retrieving a thin, arbitrary candidate set.
+    pub rag_min_candidates: i64,
+    /// Cosine floor for deciding a stored topic/entity is one the question is
+    /// about.
+    pub rag_term_match_threshold: f64,
+    /// Hard cap on how many terms one question may match, so a query sitting
+    /// near the centroid of the whole vocabulary cannot select the corpus.
+    pub rag_term_match_top_n: i64,
     /// Whether uploads defer metadata extraction to that separate pass.
     ///
     /// Off: uploads extract inline with the chat model, as before. On: an
@@ -549,6 +578,11 @@ pub struct AppConfigUpdate {
     pub rag_idle_unload_seconds: Option<i64>,
     pub memory_budget_percent: Option<i64>,
     pub extraction_llm_model_path: Option<String>,
+    pub rag_metadata_weight: Option<f64>,
+    pub rag_context_mode: Option<String>,
+    pub rag_min_candidates: Option<i64>,
+    pub rag_term_match_threshold: Option<f64>,
+    pub rag_term_match_top_n: Option<i64>,
     pub deep_extraction_enabled: Option<bool>,
     pub last_extraction_report: Option<String>,
     pub vocabulary_hints: Option<String>,
@@ -574,7 +608,9 @@ mentioned in the text; \"label\" MUST be exactly one of: PERSON (named individua
 (date/time references), MONEY (currency amounts) — omit any entity that doesn't clearly fit one \
 of these five categories. \"topics\" is 2-3 short high-level theme tags. \"keywords\" is 3-6 \
 specific key terms or short phrases from the text (more granular than topics). \"summary\" is \
-1-2 sentences. If the text contains none of something, use an empty list.";
+1-2 sentences. Write \"summary\", \"topics\" and \"keywords\" in the SAME LANGUAGE as the input \
+text; leave \"entities\" exactly as they appear. If the text contains none of something, use an \
+empty list.";
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Voice {
@@ -653,6 +689,53 @@ pub struct EmbeddedChunk {
     pub document_id: String,
     pub text: String,
     pub embedding: Vec<f32>,
+    /// LLM-written summary, for the `summary`/`both` prompt context modes.
+    pub summary: String,
+    /// Normalized topic + entity strings this chunk holds, for the metadata
+    /// filter's posting list. Parsed from the stored JSON at load time so the
+    /// chunk row stays the single source of truth for term membership.
+    pub terms: Vec<String>,
+    /// Vector over summary+topics+entities. `None` for a chunk whose metadata
+    /// has not been extracted, which then scores on its text vector alone.
+    pub metadata_embedding: Option<Vec<f32>>,
+}
+
+/// One distinct topic/entity string in the corpus, with its embedding —
+/// the vocabulary the metadata filter ranks a question against.
+#[derive(Debug, Clone)]
+pub struct TermVector {
+    pub term: String,
+    pub embedding: Vec<f32>,
+}
+
+/// Lowercases, trims and collapses whitespace so the same concept written
+/// two ways lands on one term.
+///
+/// Deliberately conservative: it does not stem or split on punctuation
+/// inside a term, because the vocabulary here is dominated by proper nouns
+/// ("Pondok Modern Tazakka", "Anang Rikza Masyhadi") where an aggressive
+/// normalizer would merge genuinely different entities.
+pub fn normalize_term(raw: &str) -> String {
+    /// Longest string still plausibly a topic or named entity.
+    ///
+    /// Extraction sometimes returns a whole sentence as an "entity" — a real
+    /// example from this corpus ran 105 characters: *"tazakka! jawaban:
+    /// mumtaz! ... oke, pertanyaan terakhir"*. Such a term matches nothing
+    /// useful, dilutes IDF, and costs an embedding, so it is rejected here
+    /// rather than polluting the vocabulary. Generous enough for real
+    /// entities: "Pondok Modern Tazakka" is 21 characters.
+    const MAX_TERM_CHARS: usize = 64;
+
+    let cleaned = raw.trim();
+    if cleaned.chars().count() > MAX_TERM_CHARS {
+        return String::new();
+    }
+    cleaned
+        .trim_matches(|c: char| c.is_ascii_punctuation())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// The most recently active conversation's last few turns, for the `/`
@@ -771,6 +854,35 @@ mod tests {
     #[test]
     fn empty_history_is_fine() {
         assert!(history_window(&[], 8).is_empty());
+    }
+
+    #[test]
+    fn normalize_term_folds_case_and_whitespace() {
+        assert_eq!(normalize_term("  Pondok   Modern  Tazakka "), "pondok modern tazakka");
+        assert_eq!(normalize_term("Leadership."), "leadership");
+        assert_eq!(normalize_term(""), "");
+    }
+
+    /// Deliberately conservative: this vocabulary is mostly proper nouns, and
+    /// an aggressive normalizer would merge genuinely different entities.
+    /// Extraction occasionally returns a whole sentence as an "entity".
+    /// Those must not enter the vocabulary: they match nothing, dilute IDF,
+    /// and cost an embedding each.
+    #[test]
+    fn normalize_term_rejects_sentence_length_junk() {
+        let junk = "tazakka! jawaban: mumtaz! tazakka! jawaban: perekut umat, \
+                    yes we can! dua puluh. oke, pertanyaan terakhir";
+        assert_eq!(normalize_term(junk), "", "a 105-char 'entity' must be dropped");
+        // Real entities are well inside the bound.
+        assert_eq!(normalize_term("Pondok Modern Tazakka"), "pondok modern tazakka");
+    }
+
+    #[test]
+    fn normalize_term_keeps_distinct_entities_distinct() {
+        assert_ne!(normalize_term("Anang Rikza Masyhadi"), normalize_term("Anizar Masyhadi"));
+        assert_ne!(normalize_term("Pondok Modern Tazakka"), normalize_term("Pesantren Al-Fatih"));
+        // Internal punctuation is preserved — only the edges are trimmed.
+        assert_eq!(normalize_term("Al-Fatih"), "al-fatih");
     }
 
     #[test]

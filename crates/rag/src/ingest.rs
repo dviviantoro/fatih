@@ -253,16 +253,48 @@ fn parse_extraction<T: for<'de> Deserialize<'de>>(raw: &str) -> Option<T> {
 /// per-chunk extraction failure shouldn't fail the whole document's
 /// ingestion — the chunk's raw text and embedding are still useful for
 /// retrieval even without NER/topics).
+/// Appends an explicit "write in <language>" instruction to an extraction
+/// prompt.
+///
+/// The prompt already asks for output in the input's language, and a 1.5B
+/// model **ignores it** — verified: Indonesian documents kept producing
+/// English summaries. Naming the language outright is a far stronger
+/// instruction than asking the model to infer it.
+///
+/// This matters well beyond cosmetics. Document summaries are what the
+/// retrieval router matches questions against, so an English summary of an
+/// Indonesian document makes Indonesian questions fall *below* the routing
+/// threshold — measured here, "Tazakka itu apa?" stopped reaching the
+/// knowledge base entirely once its summary was rewritten in English.
+///
+/// Appended programmatically rather than baked into the default prompt, for
+/// the same reason `db::language_directive` is: the prompt is user-editable,
+/// and a customized one should still get the language right. `"unknown"`
+/// (whatlang could not decide) adds nothing.
+fn with_language_directive(prompt: &str, language: &str) -> String {
+    let language = language.trim();
+    if language.is_empty() || language.eq_ignore_ascii_case("unknown") {
+        return prompt.to_string();
+    }
+    format!(
+        "{prompt} IMPORTANT: write \"summary\", \"topics\" and \"keywords\" in {language}, \
+         not in English. Leave \"entities\" exactly as they appear in the text."
+    )
+}
+
 pub async fn extract_chunk_metadata(
     llm: &Arc<ChatEngine>,
     backend: &Backend,
     chunk_text: &str,
     prompt_override: Option<&str>,
+    language: &str,
 ) -> ChunkExtraction {
-    let prompt = prompt_override
+    let base = prompt_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(CHUNK_PROMPT);
+    let prompt = with_language_directive(base, language);
+    let prompt = prompt.as_str();
     let truncated: String = chunk_text.chars().take(4000).collect();
 
     // Retried once, because the failure is usually a *sampling* accident, not
@@ -311,10 +343,15 @@ pub async fn extract_document_metadata(
     llm: &Arc<ChatEngine>,
     backend: &Backend,
     chunk_summaries: &[String],
+    language: &str,
 ) -> DocumentExtraction {
     let joined = chunk_summaries.join("\n");
     let truncated: String = joined.chars().take(6000).collect();
-    match run_json_extraction(llm, backend, DOCUMENT_PROMPT, &truncated, 1234).await {
+    // The document summary is what the retrieval router matches questions
+    // against, so getting its language right is not cosmetic — see
+    // `with_language_directive`.
+    let prompt = with_language_directive(DOCUMENT_PROMPT, language);
+    match run_json_extraction(llm, backend, &prompt, &truncated, 1234).await {
         Ok(raw) => match parse_extraction::<DocumentExtraction>(&raw) {
             Some(extraction) => extraction,
             None => {
@@ -395,6 +432,25 @@ mod tests {
     /// The exact shape observed in production before the repetition penalty
     /// existed: a valid prefix followed by an endless repeat cut off by the
     /// token cap. Everything before the cut should survive.
+    #[test]
+    fn language_directive_names_the_language_explicitly() {
+        let out = with_language_directive("BASE.", "Indonesian");
+        assert!(out.starts_with("BASE."));
+        assert!(out.contains("Indonesian"));
+        // Entities are proper nouns — translating them would break the term
+        // index, which matches questions against stored entity strings.
+        assert!(out.contains("entities"));
+    }
+
+    /// whatlang returns "unknown" when it cannot decide. Inventing a language
+    /// there would be worse than saying nothing.
+    #[test]
+    fn language_directive_is_skipped_when_language_is_unknown() {
+        assert_eq!(with_language_directive("BASE.", "unknown"), "BASE.");
+        assert_eq!(with_language_directive("BASE.", "UNKNOWN"), "BASE.");
+        assert_eq!(with_language_directive("BASE.", "  "), "BASE.");
+    }
+
     #[test]
     fn salvage_recovers_the_prefix_of_a_degenerate_repetition() {
         let mut raw = String::from(r#"{"entities": ["#);

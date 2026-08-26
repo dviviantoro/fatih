@@ -100,6 +100,11 @@
     memory_budget_percent: document.getElementById('memory_budget_percent'),
     rag_idle_unload_seconds: document.getElementById('rag_idle_unload_seconds'),
     deep_extraction_enabled: document.getElementById('deep_extraction_enabled'),
+    rag_metadata_weight: document.getElementById('rag_metadata_weight'),
+    rag_context_mode: document.getElementById('rag_context_mode'),
+    rag_min_candidates: document.getElementById('rag_min_candidates'),
+    rag_term_match_threshold: document.getElementById('rag_term_match_threshold'),
+    rag_term_match_top_n: document.getElementById('rag_term_match_top_n'),
     tts_steps: document.getElementById('tts_steps'),
     tts_first_chunk_steps: document.getElementById('tts_first_chunk_steps'),
     tts_speed: document.getElementById('tts_speed'),
@@ -122,6 +127,8 @@
   bindRangeOutput('vad_min_speech_ms', 0);
   bindRangeOutput('llm_temperature');
   bindRangeOutput('asr_temperature');
+  bindRangeOutput('rag_metadata_weight');
+  bindRangeOutput('rag_term_match_threshold');
   bindRangeOutput('llm_top_p');
   bindRangeOutput('tts_speed');
   bindRangeOutput('tts_steps', 0);
@@ -1059,6 +1066,15 @@
     fields.memory_budget_percent.value = String(cfg.memory_budget_percent);
     fields.rag_idle_unload_seconds.value = String(cfg.rag_idle_unload_seconds);
     fields.deep_extraction_enabled.value = String(cfg.deep_extraction_enabled);
+    fields.rag_metadata_weight.value = cfg.rag_metadata_weight;
+    fields.rag_context_mode.value = cfg.rag_context_mode;
+    fields.rag_min_candidates.value = cfg.rag_min_candidates;
+    fields.rag_term_match_threshold.value = cfg.rag_term_match_threshold;
+    fields.rag_term_match_top_n.value = cfg.rag_term_match_top_n;
+    document.getElementById('rag_metadata_weight_out').textContent =
+      Number(cfg.rag_metadata_weight).toFixed(2);
+    document.getElementById('rag_term_match_threshold_out').textContent =
+      Number(cfg.rag_term_match_threshold).toFixed(2);
     document.getElementById('last-extraction-report').textContent =
       cfg.last_extraction_report ? `Last pass: ${cfg.last_extraction_report}.` : '';
     fields.llm_top_p.value = cfg.llm_top_p;
@@ -1296,6 +1312,11 @@
       memory_budget_percent: Number(fields.memory_budget_percent.value),
       rag_idle_unload_seconds: Number(fields.rag_idle_unload_seconds.value),
       deep_extraction_enabled: fields.deep_extraction_enabled.value === 'true',
+      rag_metadata_weight: Number(fields.rag_metadata_weight.value),
+      rag_context_mode: fields.rag_context_mode.value,
+      rag_min_candidates: Number(fields.rag_min_candidates.value),
+      rag_term_match_threshold: Number(fields.rag_term_match_threshold.value),
+      rag_term_match_top_n: Number(fields.rag_term_match_top_n.value),
       extraction_llm_model_path: extractionSelect.value,
       backchannel_enabled: backchannelSelect.value === 'true',
       vocabulary_hints: fields.vocabulary_hints.value,

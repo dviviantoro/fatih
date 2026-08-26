@@ -166,6 +166,15 @@ pub async fn upload_document(
             rag::ingest_document(&db, &llm, &embedder, &doc_id, &filename, &content_type, &bytes)
                 .await;
         if result.is_ok() {
+            // Terms outlive the chunks that introduced them unless pruned,
+            // and a stale term keeps steering questions toward content that
+            // no longer exists. Done here so it happens on exactly the events
+            // that already rebuild the vector index.
+            if let Ok(removed) = db.prune_orphan_terms().await {
+                if removed > 0 {
+                    tracing::info!(removed, "pruned orphan RAG terms");
+                }
+            }
             match rag::load_index(&db).await {
                 Ok(new_index) => {
                     *rag_index.write().await = new_index;
@@ -331,6 +340,15 @@ pub async fn reingest_document(
         )
         .await;
         if result.is_ok() {
+            // Terms outlive the chunks that introduced them unless pruned,
+            // and a stale term keeps steering questions toward content that
+            // no longer exists. Done here so it happens on exactly the events
+            // that already rebuild the vector index.
+            if let Ok(removed) = db.prune_orphan_terms().await {
+                if removed > 0 {
+                    tracing::info!(removed, "pruned orphan RAG terms");
+                }
+            }
             match rag::load_index(&db).await {
                 Ok(new_index) => {
                     *rag_index.write().await = new_index;
@@ -425,6 +443,15 @@ pub async fn delete_document(
         }
     }
 
+            // Terms outlive the chunks that introduced them unless pruned,
+            // and a stale term keeps steering questions toward content that
+            // no longer exists. Done here so it happens on exactly the events
+            // that already rebuild the vector index.
+            if let Ok(removed) = state.db.prune_orphan_terms().await {
+                if removed > 0 {
+                    tracing::info!(removed, "pruned orphan RAG terms");
+                }
+            }
     match rag::load_index(&state.db).await {
         Ok(new_index) => *state.rag_index.write().await = new_index,
         Err(e) => tracing::error!(error = %e, "failed to refresh rag index after delete"),

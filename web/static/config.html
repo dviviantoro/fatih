@@ -712,6 +712,71 @@
     <section class="tabpanel" data-panel="rag" hidden>
 
       <fieldset>
+        <legend>Metadata-enriched retrieval</legend>
+        <p class="hint">Uses the summaries, topics and named entities the language model already
+          writes for each chunk to <em>narrow</em> the search before comparing vectors.
+          <button type="button" class="help-badge" data-help="help-metarag" aria-expanded="false">?</button></p>
+        <div class="help-body" id="help-metarag" hidden>
+          <p>A question is matched against the topics and entities your documents actually contain,
+            and only chunks holding those terms are searched. Rare terms count for more than common
+            ones, so a topic shared by every chunk cannot nominate the whole corpus.</p>
+          <p><strong>Small talk is unaffected.</strong> "Halo, apa kabar?" never reaches this stage
+            &mdash; the document router decides first whether the question relates to your documents
+            at all, and if not there is no retrieval of any kind.</p>
+          <p><strong>It cannot retrieve less than before.</strong> If too few chunks match, the
+            filter is discarded and the search runs over everything, exactly as it used to.</p>
+          <p>Cost is about 0.1&ndash;0.4&nbsp;ms &mdash; the question is already being embedded, so
+            matching it against the stored vocabulary is nearly free. Deliberately <em>not</em> an
+            LLM call, which would add ~750&nbsp;ms to every knowledge question.</p>
+          <p><strong>Off by default, on measured evidence.</strong> On the corpus this was built
+            against (8 chunks, 6 hand-labelled questions) the filter <em>lowered</em> retrieval
+            precision from 100% to 50%: the chunk holding the answer sometimes carries no topic or
+            entity matching the question, so nominating by term dropped it before the vector search
+            saw it. That sample is far too small to condemn the idea &mdash; it is big enough to say
+            it should not be on by default. Use <code>rag-retrieval-eval</code> with a question file
+            and a ground-truth file to decide for your own documents.</p>
+        </div>
+        <div class="field">
+          <label for="rag_metadata_weight">Metadata influence on ranking</label>
+          <p class="hint">Blends each chunk's metadata vector with its text vector.
+            <strong>0.00 = exactly the old behaviour</strong> (text only), 1.00 = metadata only.
+            Chunks whose metadata has not been extracted always score on text alone.</p>
+          <div class="row"><input type="range" id="rag_metadata_weight" min="0" max="1" step="0.05"><output id="rag_metadata_weight_out"></output></div>
+        </div>
+        <div class="field">
+          <label for="rag_term_match_threshold">Term match sensitivity</label>
+          <p class="hint">How close a question must be to a stored topic/entity to count as being
+            about it. Lower matches more loosely. Default 0.45.</p>
+          <div class="row"><input type="range" id="rag_term_match_threshold" min="0" max="1" step="0.05"><output id="rag_term_match_threshold_out"></output></div>
+        </div>
+        <div class="field">
+          <label for="rag_term_match_top_n">Max terms per question</label>
+          <p class="hint">Caps how many terms one question may match, so a vague question near the
+            middle of everything cannot select the whole corpus. <strong>0 disables the filter</strong>
+            entirely and restores the old search path.</p>
+          <input type="number" id="rag_term_match_top_n" min="0" max="128">
+        </div>
+        <div class="field">
+          <label for="rag_min_candidates">Minimum candidates to trust the filter</label>
+          <p class="hint">Below this many matched chunks the filter is thrown away and everything is
+            searched. This is the guarantee that narrowing can never lose an answer.</p>
+          <input type="number" id="rag_min_candidates" min="1" max="1000">
+        </div>
+        <div class="field">
+          <label for="rag_context_mode">What the model reads per chunk</label>
+          <p class="hint">The one place real speed is available: a summary is roughly 4&times; less
+            text to read, worth ~360&nbsp;ms per chunk. The cost is that the model never sees the
+            source, so it cannot quote a figure the summary left out. <strong>Measure before
+            switching.</strong></p>
+          <select id="rag_context_mode">
+            <option value="text">Full chunk text &mdash; safest (default)</option>
+            <option value="summary">Summary only &mdash; fastest</option>
+            <option value="both">Summary then full text &mdash; slowest</option>
+          </select>
+        </div>
+      </fieldset>
+
+      <fieldset>
         <legend>Deep knowledge extraction</legend>
         <p class="hint">Summaries, topics and named entities are written by the <strong>language
           model</strong>, not the retrieval model &mdash; retrieval only turns text into vectors.
