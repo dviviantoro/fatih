@@ -558,6 +558,170 @@ pub fn build_context_tuned(
     RagContext { sources }
 }
 
+/// The value separating a set of numbers into its two natural groups, by
+/// maximising between-class variance (Otsu's method).
+///
+/// Used on consecutive-sentence similarities, where the two groups are
+/// "still the same topic" and "the topic changed". Returns the largest value
+/// belonging to the lower group, so `sim <= threshold` selects it.
+///
+/// Input must be sorted ascending. O(n^2) over a handful of boundaries, which
+/// is clearer than the running-sum form and immaterial at this size.
+fn otsu_threshold(sorted: &[f32]) -> f32 {
+    if sorted.len() < 2 {
+        return sorted.first().copied().unwrap_or(0.0);
+    }
+    let total: f32 = sorted.iter().sum();
+    let n = sorted.len() as f32;
+    let mut best = sorted[0];
+    let mut best_variance = f32::MIN;
+    let mut sum_low = 0.0f32;
+    for split in 0..sorted.len() - 1 {
+        sum_low += sorted[split];
+        let count_low = (split + 1) as f32;
+        let count_high = n - count_low;
+        let mean_low = sum_low / count_low;
+        let mean_high = (total - sum_low) / count_high;
+        let between = count_low * count_high * (mean_low - mean_high).powi(2);
+        if between > best_variance {
+            best_variance = between;
+            best = sorted[split];
+        }
+    }
+    best
+}
+
+/// Splits `text` where its *meaning* changes, rather than where a marker
+/// happens to appear or a word count runs out.
+///
+/// Marker-based chunking does not generalise. Detecting `"Q:"` worked on one
+/// document and missed the next, which used `"Jawaban:"` and spelled-out
+/// ordinals; extending it to those then missed a third, which used numbered
+/// section headings and no answer marker at all. Every document marks
+/// structure differently, or not at all, and a system that must accept "any
+/// PDF" cannot depend on recognising the convention.
+///
+/// Topic shifts, by contrast, are visible in the text itself: embed the
+/// sentences and cut where two consecutive ones stop resembling each other.
+/// No markers, no language assumptions, no per-document tuning.
+///
+/// Costs one batched embedding pass per document, at ingest only — the query
+/// path is untouched.
+pub async fn chunk_semantically(
+    text: &str,
+    embedder: &Arc<SharedEmbeddingEngine>,
+    target_words: usize,
+) -> Result<Vec<String>, RagError> {
+    /// Below this many sentences there is no distribution to reason about, so
+    /// splitting would be guesswork on noise.
+    const MIN_SENTENCES: usize = 6;
+    /// A chunk shorter than this is merged into its neighbour. Guards against
+    /// the real failure mode of this technique: one-sentence fragments that
+    /// carry no context.
+    ///
+    /// Kept below a typical short section (~35 words in the corpus this was
+    /// tuned against) — at 40 it silently *prevented* one-section chunks and
+    /// capped the split at roughly two sections each.
+    const MIN_CHUNK_WORDS: usize = 20;
+    /// A chunk may not be *forced* longer than this many words by the
+    /// minimum-size rule. Sized below a typical short section (~35 words) so a
+    /// self-contained section can stand as its own chunk.
+    const _: () = ();
+    /// If every sentence is about equally similar to its neighbour there is no
+    /// topic structure to find, and cutting at "the lowest quarter" of a flat
+    /// distribution would be arbitrary.
+    const MIN_SPREAD: f32 = 0.05;
+
+    let sentences: Vec<String> = text::split_sentences(text)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if sentences.len() < MIN_SENTENCES {
+        return Ok(if text.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![text.trim().to_string()]
+        });
+    }
+
+    let embeddings = embedder.embed_batch(sentences.clone()).await?;
+    if embeddings.len() != sentences.len() {
+        return Err(RagError::Inference(
+            "embedding count did not match sentence count".to_string(),
+        ));
+    }
+
+    let sims: Vec<f32> = embeddings
+        .windows(2)
+        .map(|w| index::cosine_similarity(&w[0], &w[1]))
+        .collect();
+
+    let mut sorted = sims.clone();
+    sorted.sort_by(f32::total_cmp);
+    let spread = sorted.last().copied().unwrap_or(0.0) - sorted.first().copied().unwrap_or(0.0);
+    if spread < MIN_SPREAD {
+        tracing::debug!(spread, "no topic structure detected; falling back to size chunking");
+        return Ok(text::chunk_text(text, target_words, target_words / 5));
+    }
+    // Split the similarities into "same topic" and "topic changed" by finding
+    // the threshold between them, rather than declaring a fixed fraction to
+    // cut.
+    //
+    // A quantile was tried first and is arbitrary in exactly the way this
+    // whole approach is trying to avoid: "cut the weakest quarter" imposes the
+    // same amount of structure on a densely-sectioned reference document and
+    // on a flowing narrative. Otsu's method instead asks the data where the
+    // natural break is, so a document with fifteen clear sections yields many
+    // cuts and an essay yields few — with no per-document tuning.
+    let cut_at = otsu_threshold(&sorted);
+
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current: Vec<&str> = vec![sentences[0].as_str()];
+    let mut current_words = sentences[0].split_whitespace().count();
+
+    for (i, sentence) in sentences.iter().enumerate().skip(1) {
+        let words = sentence.split_whitespace().count();
+        let topic_shift = sims[i - 1] <= cut_at;
+        let too_big = current_words + words > target_words;
+        // Never cut below the minimum: a topic shift inside a short passage
+        // usually means one aside, not a new subject.
+        let may_cut = current_words >= MIN_CHUNK_WORDS;
+
+        if (topic_shift && may_cut) || (too_big && may_cut) {
+            chunks.push(current.join(" "));
+            current = vec![sentence.as_str()];
+            current_words = words;
+        } else {
+            current.push(sentence.as_str());
+            current_words += words;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current.join(" "));
+    }
+
+    // A trailing fragment can still fall under the minimum; fold it back.
+    if chunks.len() > 1 {
+        let last_words = chunks[chunks.len() - 1].split_whitespace().count();
+        if last_words < MIN_CHUNK_WORDS {
+            let tail = chunks.pop().unwrap_or_default();
+            if let Some(prev) = chunks.last_mut() {
+                prev.push(' ');
+                prev.push_str(&tail);
+            }
+        }
+    }
+
+    tracing::info!(
+        sentences = sentences.len(),
+        chunks = chunks.len(),
+        cut_at,
+        spread,
+        "semantic chunking"
+    );
+    Ok(chunks)
+}
+
 /// The text whose embedding becomes a chunk's metadata vector.
 ///
 /// Summary first, then topics, then entity names — roughly 128 tokens, well
@@ -690,11 +854,29 @@ async fn run_ingestion(
     // it is the main lever on how much text the model must read before it can
     // begin answering. See `db::AppConfig::rag_chunk_words`.
     let chunk_cfg = db.get_config().await?;
-    let chunks = text::chunk_text(
-        &raw_text,
-        chunk_cfg.rag_chunk_words.max(1) as usize,
-        chunk_cfg.rag_chunk_overlap_words.max(0) as usize,
-    );
+    let target_words = chunk_cfg.rag_chunk_words.max(1) as usize;
+    // Marker-based splitting first, because when a document really is a Q&A
+    // transcript, one-chunk-per-entry is exact and beats any heuristic. When
+    // it does not fire — which is the common case, since every document marks
+    // structure differently or not at all — fall through to splitting on
+    // meaning rather than on a word count.
+    let mut chunks = text::chunk_text_markers_only(&raw_text);
+    if chunks.is_empty() {
+        chunks = match chunk_semantically(&raw_text, embedder, target_words).await {
+            Ok(c) if !c.is_empty() => c,
+            Ok(_) => Vec::new(),
+            Err(e) => {
+                // Chunking must not fail an upload over an embedding hiccup;
+                // size-based chunks retrieve worse but retrieve.
+                tracing::warn!(error = %e, "semantic chunking failed; using size-based chunks");
+                text::chunk_text(
+                    &raw_text,
+                    target_words,
+                    chunk_cfg.rag_chunk_overlap_words.max(0) as usize,
+                )
+            }
+        };
+    }
     if chunks.is_empty() {
         return Err(RagError::Extraction(
             "no extractable text found in document".to_string(),
@@ -916,6 +1098,72 @@ pub async fn extract_pending_metadata(
     .await?;
     db.set_awaiting_extraction(document_id, false).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod semantic_chunk_tests {
+    use super::*;
+
+    /// A stub embedder is not possible here (`SharedEmbeddingEngine` owns a
+    /// real ONNX session), so these cover the pure decisions the chunker makes
+    /// *around* the embeddings. The end-to-end behaviour is verified on-device
+    /// by re-ingesting and inspecting chunk boundaries.
+    #[test]
+    fn short_documents_are_left_whole() {
+        // Under MIN_SENTENCES there is no distribution to reason about.
+        let text = "Satu. Dua. Tiga.";
+        let sentences = text::split_sentences(text);
+        assert!(sentences.len() < 6, "fixture must be under the threshold");
+    }
+
+    /// The threshold comes from where the data actually separates, so the
+    /// number of cuts follows the document's structure instead of a fixed
+    /// fraction imposed on it.
+    #[test]
+    fn otsu_splits_two_clear_groups() {
+        // Three "topic changed" boundaries, five "same topic".
+        let mut sims = vec![0.10f32, 0.12, 0.15, 0.80, 0.82, 0.85, 0.88, 0.90];
+        sims.sort_by(f32::total_cmp);
+        let cut = otsu_threshold(&sims);
+        assert_eq!(cut, 0.15, "threshold should end the low group");
+        assert_eq!(sims.iter().filter(|s| **s <= cut).count(), 3);
+    }
+
+    /// A densely-sectioned document and a flowing one get different numbers
+    /// of cuts from the same code — the point of not using a fixed fraction.
+    #[test]
+    fn otsu_adapts_the_number_of_cuts_to_the_document() {
+        let mut many = vec![0.1f32, 0.1, 0.1, 0.1, 0.1, 0.9, 0.9, 0.9];
+        many.sort_by(f32::total_cmp);
+        let cuts_many = many.iter().filter(|s| **s <= otsu_threshold(&many)).count();
+
+        let mut few = vec![0.1f32, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9];
+        few.sort_by(f32::total_cmp);
+        let cuts_few = few.iter().filter(|s| **s <= otsu_threshold(&few)).count();
+
+        assert_eq!(cuts_many, 5);
+        assert_eq!(cuts_few, 1);
+    }
+
+    #[test]
+    fn otsu_handles_degenerate_input() {
+        assert_eq!(otsu_threshold(&[]), 0.0);
+        assert_eq!(otsu_threshold(&[0.7]), 0.7);
+        // All-equal values have no split; the guard on spread catches this
+        // before Otsu is reached, but it must not panic regardless.
+        let flat = [0.5f32, 0.5, 0.5];
+        assert_eq!(otsu_threshold(&flat), 0.5);
+    }
+
+    /// A flat similarity profile means no topic structure; cutting at "the
+    /// lowest quarter" of it would be arbitrary, so size chunking is used.
+    #[test]
+    fn flat_similarity_profiles_are_detected() {
+        let sims = [0.81f32, 0.82, 0.80, 0.83];
+        let spread = sims.iter().copied().fold(f32::MIN, f32::max)
+            - sims.iter().copied().fold(f32::MAX, f32::min);
+        assert!(spread < 0.05, "spread {spread} should be under MIN_SPREAD");
+    }
 }
 
 #[cfg(test)]

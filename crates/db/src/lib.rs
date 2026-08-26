@@ -59,6 +59,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "../migrations/0030_route_threshold_for_chunk_evidence.sql"
         )),
+        M::up(include_str!("../migrations/0031_route_threshold_035.sql")),
     ])
 }
 

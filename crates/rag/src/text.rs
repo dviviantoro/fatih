@@ -43,6 +43,49 @@ fn sanitize_extracted(text: &str) -> String {
         .collect()
 }
 
+/// Splits `text` into sentences on `.`/`!`/`?` followed by whitespace.
+///
+/// Deliberately simple, and deliberately *not* abbreviation-aware: the input
+/// is PDF-extracted prose in several languages, where a cleverer splitter has
+/// more ways to be wrong than right. Over-splitting is harmless here — the
+/// semantic chunker merges short runs back together — while under-splitting
+/// would hide a topic boundary from it entirely.
+///
+/// Trailing quotes and brackets are tolerated after the terminator so
+/// `he said "yes." Then` breaks in the right place.
+pub fn split_sentences(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    for (idx, ch) in text.char_indices() {
+        if !matches!(ch, '.' | '!' | '?') {
+            continue;
+        }
+        // Skip any closing punctuation directly after the terminator.
+        let mut end = idx + ch.len_utf8();
+        while end < bytes.len() && matches!(bytes[end], b'"' | b'\'' | b')' | b']') {
+            end += 1;
+        }
+        let followed_by_space = text[end..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace);
+        if !followed_by_space {
+            continue;
+        }
+        let piece = text[start..end].trim();
+        if !piece.is_empty() {
+            out.push(piece);
+        }
+        start = end;
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
 /// Minimum number of detected "Q:" markers before text is treated as
 /// Q&A-formatted rather than prose containing a stray "Q:" — see
 /// [`qa_entry_starts`].
@@ -321,12 +364,26 @@ fn chunk_by_qa_entries(text: &str, starts: &[usize]) -> Vec<String> {
 /// whitespace-split words as a token approximation — good enough for
 /// chunk-boundary purposes without coupling chunking to a specific
 /// tokenizer.
+/// One chunk per detected Q&A/FAQ entry, or empty if the text carries no
+/// such structure.
+///
+/// Split out so ingestion can try the exact, marker-based path first and fall
+/// through to semantic chunking when it does not apply, without the caller
+/// having to know which one ran.
+pub fn chunk_text_markers_only(text: &str) -> Vec<String> {
+    let starts = qa_entry_starts(text);
+    if starts.is_empty() {
+        return Vec::new();
+    }
+    chunk_by_qa_entries(text, &starts)
+}
+
 pub fn chunk_text(text: &str, chunk_words: usize, overlap_words: usize) -> Vec<String> {
     let chunk_words = chunk_words.max(1);
 
-    let qa_starts = qa_entry_starts(text);
-    if !qa_starts.is_empty() {
-        return chunk_by_qa_entries(text, &qa_starts);
+    let marker_chunks = chunk_text_markers_only(text);
+    if !marker_chunks.is_empty() {
+        return marker_chunks;
     }
 
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -385,6 +442,33 @@ fn snap_to_sentence_end(words: &[&str], start: usize, hard_end: usize, chunk_wor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_sentences_breaks_on_terminators() {
+        let s = split_sentences("Satu dua. Tiga empat! Lima enam? Tujuh");
+        assert_eq!(s, ["Satu dua.", "Tiga empat!", "Lima enam?", "Tujuh"]);
+    }
+
+    /// A decimal or an acronym must not end a sentence — the terminator only
+    /// counts when whitespace follows.
+    #[test]
+    fn split_sentences_ignores_terminators_inside_tokens() {
+        let s = split_sentences("Ada 1.63 orang di sini. Selesai.");
+        assert_eq!(s, ["Ada 1.63 orang di sini.", "Selesai."]);
+    }
+
+    #[test]
+    fn split_sentences_allows_closing_punctuation() {
+        let s = split_sentences(r#"Dia bilang "ya." Lalu pergi."#);
+        assert_eq!(s.len(), 2, "got {s:?}");
+        assert!(s[0].ends_with('"'));
+    }
+
+    #[test]
+    fn split_sentences_handles_empty_and_single() {
+        assert!(split_sentences("   ").is_empty());
+        assert_eq!(split_sentences("Hanya satu kalimat"), ["Hanya satu kalimat"]);
+    }
 
     #[test]
     fn chunk_text_empty_input_yields_no_chunks() {

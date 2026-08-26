@@ -1,0 +1,24 @@
+-- Move the routing threshold from 0.5 to 0.35, measured.
+--
+-- 0030 set 0.5 from a corpus whose document contained conversational material
+-- (yel-yel chants, "siapa kamu sih?"), so small talk scored 0.400-0.488 and
+-- overlapped the question band. A clean reference document has no such
+-- content, and the separation is wide:
+--
+--     knowledge questions   0.390 - 0.841
+--     small talk            0.178 - 0.229
+--
+-- 0.35 sits in the middle of that gap. At 0.5 two real questions ("Apa itu
+-- AIST?" at 0.390, "Apa visi kaderisasi 2045?" at 0.490) were rejected as
+-- "not about any document" and answered from general knowledge, one of them
+-- with an invented expansion of the acronym.
+--
+-- **This value is corpus-dependent and is meant to be tuned.** The recipe:
+-- set it to 0 and run `rag-retrieval-eval` over your questions plus a handful
+-- of greetings; it prints the top-1 score for each. Pick a value above the
+-- small-talk band and below the question band. If the two bands overlap, the
+-- document contains conversational text and the choice is a trade — err high,
+-- since answering from general knowledge is safer than dragging documents
+-- into small talk.
+UPDATE app_config SET value = '0.35'
+WHERE key = 'rag_document_similarity_threshold' AND value = '0.5';
