@@ -114,8 +114,15 @@ async fn main() {
             std::fs::read_to_string(p)
                 .unwrap_or_else(|e| panic!("read {p}: {e}"))
                 .lines()
+                .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
                 .filter_map(|l| l.split_once('\t'))
-                .map(|(q, c)| (q.trim().to_string(), c.trim().to_string()))
+                // A third tab-separated column (the substring the *answer*
+                // must contain) is used by `scripts/answer_eval.py`; ignore it
+                // here so one ground-truth file drives both harnesses.
+                .map(|(q, rest)| {
+                    let chunk = rest.split('\t').next().unwrap_or(rest);
+                    (q.trim().to_string(), chunk.trim().to_string())
+                })
                 .collect()
         })
         .unwrap_or_default();

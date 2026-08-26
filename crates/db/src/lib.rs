@@ -56,6 +56,9 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "../migrations/0029_rag_defaults_off_until_measured.sql"
         )),
+        M::up(include_str!(
+            "../migrations/0030_route_threshold_for_chunk_evidence.sql"
+        )),
     ])
 }
 

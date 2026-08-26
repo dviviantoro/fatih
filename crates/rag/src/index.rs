@@ -109,10 +109,40 @@ impl RetrievalIndex {
     /// clearing `threshold`, most similar first. Empty result means "answer
     /// from general knowledge, skip RAG entirely."
     pub fn route(&self, query_embedding: &[f32], threshold: f32) -> Vec<String> {
+        // Best chunk score per document, used alongside the summary score.
+        //
+        // A single ~200-character summary is a lossy stand-in for a document
+        // covering twenty topics, and the LLM that writes it can be narrow or
+        // simply wrong. Measured on a real corpus: the summary named three
+        // subjects out of twenty, so questions about location, alumni, awards
+        // and the rest scored below threshold and were answered "I don't
+        // know" despite the document containing them outright — 7 of 10
+        // labelled questions rejected.
+        //
+        // The strongest evidence that a question concerns a document is that
+        // some passage *in* it matches. Taking the max keeps the summary path
+        // (a good summary still routes on its own) and adds a route for
+        // everything the summary happened to omit.
+        let mut best_chunk: std::collections::HashMap<&str, f32> =
+            std::collections::HashMap::new();
+        for chunk in &self.chunks {
+            let score = cosine_similarity(query_embedding, &chunk.embedding);
+            let slot = best_chunk
+                .entry(chunk.document_id.as_str())
+                .or_insert(f32::MIN);
+            if score > *slot {
+                *slot = score;
+            }
+        }
+
         let mut scored: Vec<(f32, &str)> = self
             .documents
             .iter()
-            .map(|d| (cosine_similarity(query_embedding, &d.embedding), d.id.as_str()))
+            .map(|d| {
+                let summary = cosine_similarity(query_embedding, &d.embedding);
+                let chunk = best_chunk.get(d.id.as_str()).copied().unwrap_or(f32::MIN);
+                (summary.max(chunk), d.id.as_str())
+            })
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         if tracing::enabled!(tracing::Level::DEBUG) {
@@ -486,6 +516,31 @@ mod tests {
         );
         let matches = index.route(&[1.0, 0.0], 0.5);
         assert_eq!(matches, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    /// A document whose *summary* misses the topic must still route when one
+    /// of its chunks matches. This is the regression that made the robot
+    /// answer "I don't know" about content it demonstrably held.
+    #[test]
+    fn route_matches_on_chunk_evidence_when_the_summary_misses() {
+        let index = RetrievalIndex::new(
+            // Summary points the wrong way entirely.
+            vec![doc("a", vec![0.0, 1.0])],
+            vec![chunk("c1", "a", vec![1.0, 0.0])],
+        );
+        assert_eq!(index.route(&[1.0, 0.0], 0.5), vec!["a".to_string()]);
+    }
+
+    /// Chunk evidence must not become a back door: a query matching neither
+    /// the summary nor any passage still routes nowhere, which is what keeps
+    /// small talk out of the knowledge base.
+    #[test]
+    fn route_still_rejects_when_neither_summary_nor_chunks_match() {
+        let index = RetrievalIndex::new(
+            vec![doc("a", vec![0.0, 1.0])],
+            vec![chunk("c1", "a", vec![0.0, 1.0])],
+        );
+        assert!(index.route(&[1.0, 0.0], 0.5).is_empty());
     }
 
     #[test]

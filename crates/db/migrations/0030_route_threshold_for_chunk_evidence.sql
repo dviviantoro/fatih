@@ -1,0 +1,29 @@
+-- Raise the routing threshold now that routing sees chunk evidence.
+--
+-- `RetrievalIndex::route` used to score a question only against a document's
+-- ~200-character LLM summary. That summary is a lossy stand-in for a document
+-- covering twenty topics, and measured on the real corpus it named three of
+-- them — so 7 of 10 labelled questions were rejected as "not about any
+-- document" and answered "I don't know" about content the document plainly
+-- contained.
+--
+-- Routing now takes max(summary score, best chunk score), which is a much
+-- stronger and much more permissive signal, so the threshold must rise with
+-- it. Measured top-1 chunk scores on this corpus:
+--
+--     knowledge questions   0.460 - 0.846
+--     small talk            0.400 - 0.488
+--
+-- 0.5 accepts 5 of 6 knowledge questions and rejects all small talk. The
+-- ranges genuinely overlap — "apa kabar" scores 0.488 against a chunk of
+-- yel-yel chants, above "Apa itu AIST?" at 0.460 — because the document
+-- itself contains conversational material. No threshold separates them
+-- perfectly; 0.5 is the best split, and it errs toward silence rather than
+-- toward dragging documents into small talk.
+--
+-- Tune with `rag-retrieval-eval`: set this to 0 to see raw scores for your own
+-- questions, then pick a value above your small talk and below your questions.
+--
+-- Guarded on the old default so a deliberate value is preserved.
+UPDATE app_config SET value = '0.5'
+WHERE key = 'rag_document_similarity_threshold' AND value IN ('0.3', '0.0');
